@@ -36,3 +36,7 @@ _notes.json
 _ont_*.*
 ont_logout_probe*.js
 tests/
+
+# 下载任务状态（dev 冒烟/测试在当前目录生成，绝不入库）
+dl-tasks.json
+src/dl-tasks.json

@@ -37,7 +37,7 @@ import (
 var indexHTML []byte
 
 const (
-	version = "1.3.111"
+	version = "1.3.112"
 	// 面板监听策略：生产形态只监听 fnOS 统一网关 unix socket（XBOX_SOCKET），
 	// 登录态由网关注入；不监听任何 TCP 端口。仅 XBOX_DEV=1 时开 127.0.0.1 回环
 	// 端口供本地开发/自动化测试。请勿改为 ":8899" 通配绑定。
@@ -67,11 +67,12 @@ func main() {
 
 	srv := &Server{dataDir: dataDir, candidate: map[string]map[string]int64{}}
 
-	// 初始化 DDNS、终端、测速、NAT 子系统
+	// 初始化 DDNS、终端、测速、NAT、签到助手子系统
 	initDDNS(dataDir)
 	initTerminal()
 	initSpeedtest(dataDir)
 	initNAT(dataDir)
+	initSignin(dataDir)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/overview", srv.handleOverview)
@@ -92,6 +93,15 @@ func main() {
 	mux.HandleFunc("POST /api/ddns/record/save", srv.handleDDNSRecordSave)
 	mux.HandleFunc("POST /api/ddns/record/del", srv.handleDDNSRecordDel)
 	mux.HandleFunc("POST /api/ddns/sync", srv.handleDDNSSync)
+	// 签到助手（AI 积分签到）
+	mux.HandleFunc("GET /api/signin/list", signin.handleList)
+	mux.HandleFunc("POST /api/signin/account/save", signin.handleAccountSave)
+	mux.HandleFunc("POST /api/signin/account/del", signin.handleAccountDel)
+	mux.HandleFunc("POST /api/signin/config", signin.handleConfig)
+	mux.HandleFunc("POST /api/signin/run", signin.handleRun)
+	mux.HandleFunc("GET /api/signin/status", signin.handleStatus)
+	mux.HandleFunc("GET /api/signin/export", signin.handleExport)
+	mux.HandleFunc("POST /api/signin/import", signin.handleImport)
 	mux.HandleFunc("GET /api/terminal/info", srv.handleTerminalInfo)
 	mux.HandleFunc("POST /api/terminal/exec", srv.handleTerminalExec)
 	mux.HandleFunc("POST /api/terminal/close", srv.handleTerminalClose)

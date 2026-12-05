@@ -300,6 +300,8 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
 /* 进程页分类面板：进程/应用/容器/服务 顶部 chip 切换，仅显示当前 tab */
 .proc-pane{display:none}
 .proc-pane.on{display:block}
+.signin-pane{display:none}
+.signin-pane.on{display:block}
 /* 端口管理列表紧凑化：提升信息密度，两端阅读都不松散 */
 #page-ports .tbl th{padding:9px 10px;font-size:12.5px}
 #page-ports .tbl td{padding:8px 10px;font-size:13px}
@@ -475,6 +477,10 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
         DDNS服务
       </div>
+      <div class="menu-item" data-page="signin">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 10h18M8 15h3M8 3v4M16 3v4"/></svg>
+        签到助手
+      </div>
       <div class="menu-item" data-page="speedtest">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20a8 8 0 1 1 8-8"/><path d="M12 12l5-3"/><circle cx="12" cy="12" r="1.5"/><path d="M18 18l3 3"/></svg>
         网络测速
@@ -642,6 +648,42 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
         <div class="card">
           <h3>解析记录 <span class="h-action"><button class="btn btn-primary btn-sm" onclick="openRecordForm(null)">+ 添加记录</button><button class="btn btn-outline btn-sm" style="margin-left:8px" onclick="syncAllDDNS()">立即全量同步</button></span></h3>
           <div class="tblwrap"><table class="tbl"><thead><tr><th>域名</th><th>类型</th><th>IP 来源</th><th>当前值</th><th>状态</th><th>操作</th></tr></thead><tbody id="ddns-records"></tbody></table></div>
+        </div>
+      </div>
+
+      <!-- 签到助手（多页面，仿进程管理） -->
+      <div class="page sticky-page" id="page-signin">
+        <div class="sticky-head">
+          <div class="page-head"><h2>签到助手</h2><span class="sub" id="signin-sub"></span><div class="spacer"></div><button class="btn btn-primary btn-sm" onclick="loadSignin()">刷新</button><button class="btn btn-outline btn-sm" style="margin-left:8px" onclick="signinRun()">立即签到</button></div>
+          <div class="card" style="margin-bottom:14px">
+            <div class="chips" id="signin-tabs" style="margin-bottom:0">
+              <div class="chip active" data-t="ai">🤖 AI积分签到</div>
+            </div>
+          </div>
+        </div>
+        <div class="sticky-list">
+          <div class="signin-pane on" id="signin-pane-ai">
+            <div class="card" style="margin-bottom:14px">
+              <h3>账号 <span class="h-action">
+                <button class="btn btn-primary btn-sm" onclick="signinOpenAccount('wb')">+ WorkBuddy 账号</button>
+                <button class="btn btn-primary btn-sm" style="margin-left:6px" onclick="signinOpenAccount('trae')">+ TRAE 账号</button>
+                <button class="btn btn-outline btn-sm" style="margin-left:6px" onclick="signinImport()">导入密钥</button>
+                <button class="btn btn-outline btn-sm" style="margin-left:6px" onclick="signinExport('bundle')">导出密钥包</button>
+                <button class="btn btn-outline btn-sm" style="margin-left:6px" onclick="signinExport('accounts')">导出账号库</button>
+              </span></h3>
+              <div class="tblwrap"><table class="tbl"><thead><tr><th>平台</th><th>账号</th><th>登录态</th><th>状态</th><th style="text-align:right">操作</th></tr></thead><tbody id="signin-accounts"></tbody></table></div>
+            </div>
+            <div class="card" style="margin-bottom:14px">
+              <h3>签到设置</h3>
+              <div class="form-row" style="max-width:420px"><label>每日定时签到时间（HH:MM，留空表示不定时）</label><input type="text" id="signin-time" placeholder="如 08:30"></div>
+              <button class="btn btn-primary btn-sm" onclick="signinSaveConfig()">保存设置</button>
+              <div style="margin-top:10px;font-size:12px;color:var(--text3)">签到凭据与 Windows 版「双签到助手」通用：可在 exe 里导出密钥包，在此导入即可继续签到。登录二维码/客户端解密需在 Windows 完成。</div>
+            </div>
+            <div class="card">
+              <h3>最近签到 <span class="h-action"><span id="signin-lastrun" style="font-size:12px;color:var(--text3)"></span></span></h3>
+              <div id="signin-result"></div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1056,7 +1098,7 @@ document.getElementById('modal').addEventListener('click', e => { if(e.target.id
 document.getElementById('dl-modal').addEventListener('click', e => { if(e.target.id==='dl-modal') dlListClose(); });
 
 /* ---------- 导航 ---------- */
-const loaders = {overview:loadOverview, clean:()=>{}, ports:loadPorts, procs:loadProcs, autostart:loadAutostart, ddns:loadDDNS, sync:loadSyncTasks, media:()=>{ mediaSwitch(mediaTab); loadMediaTasks(); }, speedtest:stInit, browser:browserInit, terminal:()=>{ termSetConn(false); }, diskfix:loadDiskFix, settings:checkUpdate}; // 垃圾清理不自动扫描，用户点「开始扫描」才扫；终端需手动连接；媒体页经 mediaSwitch 应用当前 tab（vdl 面板初始 display:none，必须走一次 switch 才可见）再拉列表
+const loaders = {overview:loadOverview, clean:()=>{}, ports:loadPorts, procs:loadProcs, autostart:loadAutostart, ddns:loadDDNS, signin:loadSignin, sync:loadSyncTasks, media:()=>{ mediaSwitch(mediaTab); loadMediaTasks(); }, speedtest:stInit, browser:browserInit, terminal:()=>{ termSetConn(false); }, diskfix:loadDiskFix, settings:checkUpdate}; // 垃圾清理不自动扫描，用户点「开始扫描」才扫；终端需手动连接；媒体页经 mediaSwitch 应用当前 tab（vdl 面板初始 display:none，必须走一次 switch 才可见）再拉列表
 document.getElementById('menu').addEventListener('click', e => {
   const item = e.target.closest('.menu-item'); if(!item) return;
   document.querySelectorAll('.menu-item').forEach(m=>m.classList.remove('active'));
@@ -2505,6 +2547,147 @@ document.getElementById('proc-tabs').addEventListener('click',e=>{
   document.querySelectorAll('#page-procs .proc-pane').forEach(p=>p.classList.toggle('on', p.id==='pane-'+t));
 });
 document.getElementById('proc-search').addEventListener('input', function(){ procQuery=this.value.trim().toLowerCase(); renderProcs(); });
+
+/* ---------- 签到助手（AI 积分签到） ---------- */
+let signinData = null;
+function signinSwitch(t){
+  document.querySelectorAll('#signin-tabs .chip').forEach(x=>x.classList.toggle('active', x.dataset.t===t));
+  document.querySelectorAll('#page-signin .signin-pane').forEach(p=>p.classList.toggle('on', p.id==='signin-pane-'+t));
+}
+document.getElementById('signin-tabs').addEventListener('click', e=>{
+  const c = e.target.closest('.chip'); if(!c) return; signinSwitch(c.dataset.t);
+});
+async function loadSignin(){
+  try{
+    const j = await api('/api/signin/list');
+    signinData = j;
+    renderSignin();
+    const t = document.getElementById('signin-time'); if(t && document.activeElement!==t) t.value = (j.config&&j.config.checkin_time)||'';
+  }catch(e){ toast('加载签到数据失败：'+e.message,'err'); }
+}
+function signinRows(kind, list){
+  const name = kind==='wb'?'WorkBuddy':'TRAE';
+  if(!list || !list.length) return `<tr><td colspan="5" style="color:var(--text3);text-align:center">暂无${name}账号，点上方添加或从 Windows 版导入密钥包</td></tr>`;
+  return list.map(a=>{
+    const logged = a.logged ? '<span class="badge badge-green"><span class="dot"></span>已配置</span>' : '<span class="badge badge-orange"><span class="dot"></span>待登录</span>';
+    return `<tr>
+      <td><span class="badge badge-blue">${name}</span></td>
+      <td><b>${esc(a.label)}</b>${a.nickname?`<br><span style="font-size:12px;color:var(--text3)">${esc(a.nickname)}</span>`:''}</td>
+      <td>${logged}</td>
+      <td><button class="btn btn-outline btn-sm" onclick="signinStatus('${kind}','${esc(a.id)}')">查状态</button></td>
+      <td style="text-align:right"><button class="btn btn-outline btn-sm" onclick="signinOpenAccount('${kind}','${esc(a.id)}')">编辑</button> <button class="btn btn-outline btn-sm" style="color:var(--danger)" onclick="signinDel('${kind}','${esc(a.id)}')">删除</button></td>
+    </tr>`;
+  }).join('');
+}
+function renderSignin(){
+  const d = signinData||{};
+  const wbRows = signinRows('wb', d.wb&&d.wb.items), traeRows = signinRows('trae', d.trae&&d.trae.items);
+  document.getElementById('signin-accounts').innerHTML = wbRows + traeRows;
+  const total = ((d.wb&&d.wb.items)||[]).length + ((d.trae&&d.trae.items)||[]).length;
+  document.getElementById('signin-sub').textContent = total ? `${total} 个账号` : '未配置账号';
+  const lr = d.lastRun||{};
+  document.getElementById('signin-lastrun').textContent = lr.at ? `上次：${esc(lr.at)} · ${esc(lr.summary||'')}` : '';
+  const box = document.getElementById('signin-result');
+  if(!lr.at){ box.innerHTML = '<div class="empty" style="padding:20px 0">尚未签到，点右上角「立即签到」</div>'; return; }
+  box.innerHTML = `<div class="${lr.ok?'warn-box':''}" style="${lr.ok?'background:var(--success-light,#e8f7ee);border-color:#BFE5CD;color:#1a6b3c;margin-bottom:10px':''}">${lr.ok?'✅':'⚠️'} ${esc(lr.summary||'')}</div>` +
+    `<div class="tblwrap"><table class="tbl"><thead><tr><th>平台</th><th>账号</th><th>结果</th><th>积分/连续</th></tr></thead><tbody>${(lr.accounts||[]).map(a=>{
+      const sm = a.status||{};
+      const extra = (sm.credits!==undefined&&sm.credits!==null?`积分 ${esc(sm.credits)}`:'') + (sm.streak?` · 连续 ${esc(sm.streak)} 天`:'');
+      return `<tr><td>${a.kind==='wb'?'WorkBuddy':'TRAE'}</td><td>${esc(a.label)}</td><td><span class="badge ${a.result.ok?'badge-green':'badge-red'}"><span class="dot"></span>${esc(a.result.message||'')}</span></td><td>${extra||'—'}</td></tr>`;
+    }).join('')}</tbody></table></div>`;
+}
+function signinOpenAccount(kind, id){
+  const d = signinData||{};
+  const list = (d[kind]&&d[kind].items)||[];
+  const acc = id ? list.find(x=>x.id===id) : null;
+  const name = kind==='wb'?'WorkBuddy':'TRAE';
+  const body = `
+    <div class="form-row"><label>账号名称</label><input type="text" id="sa-label" value="${esc(acc?acc.label:'')}" placeholder="自定义名称"></div>
+    <div class="form-row"><label>令牌类型</label><select id="sa-tokentype">${kind==='wb'
+      ?'<option value="access_token">accessToken（接口令牌）</option><option value="refresh_token">refreshToken（长效令牌，推荐）</option>'
+      :'<option value="token">Token（Cloud-IDE-JWT）</option><option value="refreshToken">refreshToken（自动续期）</option>'}</select></div>
+    <div class="form-row"><label>令牌</label><textarea id="sa-token" rows="4" placeholder="粘贴登录令牌；留空表示保留原值"></textarea></div>
+    ${kind==='wb'?'<div class="form-row"><label>UID（可选）</label><input type="text" id="sa-uid" placeholder="X-User-Id"></div>':''}
+    ${kind==='trae'?'<div class="form-row"><label>设备号 deviceId（可选）</label><input type="text" id="sa-device" placeholder="从 exe 导入时会自动带上"></div>':''}
+    <div style="font-size:12px;color:var(--text3);line-height:1.7;margin-top:6px">令牌仅保存在 NAS 本地签到目录，不会下发到浏览器。二维码登录/客户端解密请在 Windows 版完成后导出密钥包导入。</div>`;
+  confirmDialog((acc?'编辑':'添加')+name+'账号', body, async ()=>{
+    const label = document.getElementById('sa-label').value.trim();
+    const token = document.getElementById('sa-token').value.trim();
+    const state = {};
+    if(token){
+      const tt = document.getElementById('sa-tokentype').value;
+      state[tt] = token;
+      if(kind==='wb'){
+        const uid = document.getElementById('sa-uid').value.trim(); if(uid) state.uid = uid;
+      }else{
+        const dv = document.getElementById('sa-device').value.trim(); if(dv) state.deviceId = dv;
+      }
+    }
+    try{
+      await api('/api/signin/account/save',{method:'POST',body:JSON.stringify({kind,id:id||'',label,state})});
+      toast('已保存','good'); loadSignin();
+    }catch(e){ toast(e.message,'err'); }
+  }, '保存');
+}
+function signinDel(kind, id){
+  confirmDialog('删除账号','确定删除该账号？本地保存的登录令牌会一并移除。',async ()=>{
+    try{ await api('/api/signin/account/del',{method:'POST',body:JSON.stringify({kind,id})}); toast('已删除','good'); loadSignin(); }
+    catch(e){ toast(e.message,'err'); }
+  },'删除');
+}
+async function signinStatus(kind, id){
+  toast('正在查询…','');
+  try{
+    const j = await api('/api/signin/status?kind='+encodeURIComponent(kind)+'&id='+encodeURIComponent(id));
+    const s = j.status||{};
+    toast(`${s.checkedIn?'今日已签到':'今日未签到'} · ${s.credits!==undefined&&s.credits!==null?'积分 '+s.credits:'积分 —'}${s.streak?' · 连续 '+s.streak+' 天':''}`,'good');
+  }catch(e){ toast('查询失败：'+e.message,'err'); }
+}
+async function signinRun(){
+  toast('签到中，请稍候…','');
+  try{
+    const j = await api('/api/signin/run',{method:'POST',body:'{}'});
+    toast(j.result.summary||'签到完成', j.result.ok?'good':'err');
+    loadSignin();
+  }catch(e){ toast('签到失败：'+e.message,'err'); }
+}
+async function signinSaveConfig(){
+  const t = document.getElementById('signin-time').value.trim();
+  try{ await api('/api/signin/config',{method:'POST',body:JSON.stringify({checkin_time:t})}); toast('设置已保存','good'); loadSignin(); }
+  catch(e){ toast(e.message,'err'); }
+}
+function signinImport(){
+  const inp = document.createElement('input'); inp.type='file'; inp.accept='.json,application/json';
+  inp.onchange = async ()=>{
+    const f = (inp.files||[])[0]; if(!f) return;
+    if(f.size>8*1024*1024){ toast('文件过大（上限 8MB）','err'); return; }
+    const rd = new FileReader();
+    rd.onerror = ()=>toast('读取失败','err');
+    rd.onload = async ()=>{
+      let content = rd.result;
+      try{ JSON.parse(content); }catch(e){ toast('不是有效的 JSON','err'); return; }
+      confirmDialog('导入签到密钥','将把文件中的账号登录态合并到当前列表（同名账号覆盖）。',async ()=>{
+        try{
+          const j = await api('/api/signin/import',{method:'POST',body:JSON.stringify({content})});
+          toast(j.message||'导入成功','good'); loadSignin();
+        }catch(e){ toast('导入失败：'+e.message,'err'); }
+      },'导入');
+    };
+    rd.readAsText(f);
+  };
+  inp.click();
+}
+async function signinExport(type){
+  try{
+    const url = '/api/signin/export?type='+encodeURIComponent(type);
+    const r = await fetch(url);
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const blob = await r.blob();
+    const name = type==='bundle' ? 'X-Box签到密钥.keys.json' : 'signin-accounts.json';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+  }catch(e){ toast('导出失败：'+e.message,'err'); }
+}
 document.getElementById('proc-hide-kernel').addEventListener('change', function(){ hideKernelThreads=this.checked; renderProcs(); });
 document.querySelectorAll('#page-procs th.sortable').forEach(th=>{
   th.addEventListener('click', ()=>{
