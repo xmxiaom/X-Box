@@ -37,7 +37,7 @@ import (
 var indexHTML []byte
 
 const (
-	version = "1.3.113"
+	version = "1.3.114"
 	// 面板监听策略：生产形态只监听 fnOS 统一网关 unix socket（XBOX_SOCKET），
 	// 登录态由网关注入；不监听任何 TCP 端口。仅 XBOX_DEV=1 时开 127.0.0.1 回环
 	// 端口供本地开发/自动化测试。请勿改为 ":8899" 通配绑定。
@@ -100,6 +100,8 @@ func main() {
 	mux.HandleFunc("POST /api/signin/config", signin.handleConfig)
 	mux.HandleFunc("POST /api/signin/run", signin.handleRun)
 	mux.HandleFunc("GET /api/signin/status", signin.handleStatus)
+	mux.HandleFunc("POST /api/signin/statusall", signin.handleStatusAll)
+	mux.HandleFunc("POST /api/signin/log/clear", signin.handleLogClear)
 	mux.HandleFunc("GET /api/signin/export", signin.handleExport)
 	mux.HandleFunc("POST /api/signin/import", signin.handleImport)
 	mux.HandleFunc("GET /api/terminal/info", srv.handleTerminalInfo)

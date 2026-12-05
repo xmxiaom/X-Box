@@ -671,7 +671,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
                 <button class="btn btn-outline btn-sm" style="margin-left:6px" onclick="signinExport('bundle')">导出密钥包</button>
                 <button class="btn btn-outline btn-sm" style="margin-left:6px" onclick="signinExport('accounts')">导出账号库</button>
               </span></h3>
-              <div class="tblwrap"><table class="tbl"><thead><tr><th>平台</th><th>账号</th><th>登录态</th><th>状态</th><th style="text-align:right">操作</th></tr></thead><tbody id="signin-accounts"></tbody></table></div>
+              <div class="tblwrap"><table class="tbl"><thead><tr><th>平台</th><th>账号</th><th>登录态</th><th>今日状态</th><th>积分余额</th><th style="text-align:right">操作</th></tr></thead><tbody id="signin-accounts"></tbody></table></div>
             </div>
             <div class="card" style="margin-bottom:14px">
               <h3>签到设置</h3>
@@ -680,7 +680,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
               <div style="margin-top:10px;font-size:12px;color:var(--text3)">签到凭据与 Windows 版「双签到助手」通用：可导入 JSON 密钥包继续签到，导出的密钥包也能被 Windows 版导入。登录二维码/客户端解密需在 Windows 完成。</div>
             </div>
             <div class="card">
-              <h3>最近签到 <span class="h-action"><span id="signin-lastrun" style="font-size:12px;color:var(--text3)"></span></span></h3>
+              <h3>最近签到 <span class="h-action"><span id="signin-lastrun" style="font-size:12px;color:var(--text3);margin-right:8px"></span><button class="btn btn-outline btn-sm" onclick="signinClearLog()">清空日志</button></span></h3>
               <div id="signin-result"></div>
             </div>
           </div>
@@ -2629,18 +2629,46 @@ async function loadSignin(){
     signinData = j;
     renderSignin();
     const t = document.getElementById('signin-time'); if(t && document.activeElement!==t) t.value = (j.config&&j.config.checkin_time)||'';
+    // 自动刷新线上签到状态（异步，不阻塞列表首屏；无账号或全部未配置时跳过）
+    const total = ((j.wb&&j.wb.items)||[]).length + ((j.trae&&j.trae.items)||[]).length;
+    if(total>0 && signinHasLogged(j)) signinRefreshStatus();
   }catch(e){ toast('加载签到数据失败：'+e.message,'err'); }
+}
+function signinHasLogged(j){
+  return ((j.wb&&j.wb.items)||[]).concat((j.trae&&j.trae.items)||[]).some(a=>a.logged);
+}
+async function signinRefreshStatus(){
+  try{
+    await api('/api/signin/statusall',{method:'POST',body:'{}',timeoutMs:60000});
+    const j = await api('/api/signin/list');
+    signinData = j; renderSignin();
+  }catch(e){ /* 状态查询失败不打扰用户，列表保留上次结果 */ }
 }
 function signinRows(kind, list){
   const name = kind==='wb'?'WorkBuddy':'TRAE';
-  if(!list || !list.length) return `<tr><td colspan="5" style="color:var(--text3);text-align:center">暂无${name}账号，点上方添加或导入 JSON 密钥包</td></tr>`;
+  if(!list || !list.length) return `<tr><td colspan="6" style="color:var(--text3);text-align:center">暂无${name}账号，点上方添加或导入 JSON 密钥包</td></tr>`;
   return list.map(a=>{
     const logged = a.logged ? '<span class="badge badge-green"><span class="dot"></span>已配置</span>' : '<span class="badge badge-orange"><span class="dot"></span>待登录</span>';
+    // 线上签到状态：直接展示，不再逐行点按钮
+    let status;
+    if(!a.logged) status = '<span class="badge badge-gray"><span class="dot"></span>待登录</span>';
+    else if(a.checkedIn === true) status = '<span class="badge badge-green"><span class="dot"></span>线上已签</span>';
+    else if(a.checkedIn === false) status = '<span class="badge badge-orange"><span class="dot"></span>线上未签</span>';
+    else status = '<span class="badge badge-gray"><span class="dot"></span>未查询</span>';
+    // 积分余额：余额优先；无余额时显示活动积分并标注，避免把活动积分当余额
+    let credit;
+    if(a.balance !== undefined && a.balance !== null){
+      const b = Number(a.balance);
+      credit = `<b>${isNaN(b)?esc(a.balance):b.toFixed(2)}</b>`;
+    }else if(a.credits !== undefined && a.credits !== null){
+      credit = `${esc(a.credits)}<br><span style="font-size:11px;color:var(--text3)">活动积分</span>`;
+    }else credit = '<span style="color:var(--text3)">—</span>';
     return `<tr>
       <td><span class="badge badge-blue">${name}</span></td>
       <td><b>${esc(a.label)}</b>${a.nickname?`<br><span style="font-size:12px;color:var(--text3)">${esc(a.nickname)}</span>`:''}</td>
       <td>${logged}</td>
-      <td><button class="btn btn-outline btn-sm" onclick="signinStatus('${kind}','${esc(a.id)}')">查状态</button></td>
+      <td>${status}</td>
+      <td>${credit}</td>
       <td style="text-align:right"><button class="btn btn-outline btn-sm" onclick="signinOpenAccount('${kind}','${esc(a.id)}')">编辑</button> <button class="btn btn-outline btn-sm" style="color:var(--danger)" onclick="signinDel('${kind}','${esc(a.id)}')">删除</button></td>
     </tr>`;
   }).join('');
@@ -2656,9 +2684,12 @@ function renderSignin(){
   const box = document.getElementById('signin-result');
   if(!lr.at){ box.innerHTML = '<div class="empty" style="padding:20px 0">尚未签到，点右上角「立即签到」</div>'; return; }
   box.innerHTML = `<div class="${lr.ok?'warn-box':''}" style="${lr.ok?'background:var(--success-light,#e8f7ee);border-color:#BFE5CD;color:#1a6b3c;margin-bottom:10px':''}">${lr.ok?'✅':'⚠️'} ${esc(lr.summary||'')}</div>` +
-    `<div class="tblwrap"><table class="tbl"><thead><tr><th>平台</th><th>账号</th><th>结果</th><th>积分/连续</th></tr></thead><tbody>${(lr.accounts||[]).map(a=>{
+    `<div class="tblwrap"><table class="tbl"><thead><tr><th>平台</th><th>账号</th><th>结果</th><th>积分余额 / 连续</th></tr></thead><tbody>${(lr.accounts||[]).map(a=>{
       const sm = a.status||{};
-      const extra = (sm.credits!==undefined&&sm.credits!==null?`积分 ${esc(sm.credits)}`:'') + (sm.streak?` · 连续 ${esc(sm.streak)} 天`:'');
+      let credit = '';
+      if(sm.balance!==undefined && sm.balance!==null){ const b=Number(sm.balance); credit = `余额 ${isNaN(b)?esc(sm.balance):b.toFixed(2)}`; }
+      else if(sm.credits!==undefined && sm.credits!==null){ credit = `活动积分 ${esc(sm.credits)}`; }
+      const extra = credit + (sm.streak?` · 连续 ${esc(sm.streak)} 天`:'');
       return `<tr><td>${a.kind==='wb'?'WorkBuddy':'TRAE'}</td><td>${esc(a.label)}</td><td><span class="badge ${a.result.ok?'badge-green':'badge-red'}"><span class="dot"></span>${esc(a.result.message||'')}</span></td><td>${extra||'—'}</td></tr>`;
     }).join('')}</tbody></table></div>`;
 }
@@ -2701,13 +2732,13 @@ function signinDel(kind, id){
     catch(e){ toast(e.message,'err'); }
   },'删除');
 }
-async function signinStatus(kind, id){
-  toast('正在查询…','');
-  try{
-    const j = await api('/api/signin/status?kind='+encodeURIComponent(kind)+'&id='+encodeURIComponent(id));
-    const s = j.status||{};
-    toast(`${s.checkedIn?'今日已签到':'今日未签到'} · ${s.credits!==undefined&&s.credits!==null?'积分 '+s.credits:'积分 —'}${s.streak?' · 连续 '+s.streak+' 天':''}`,'good');
-  }catch(e){ toast('查询失败：'+e.message,'err'); }
+function signinClearLog(){
+  confirmDialog('清空签到日志','将清除签到历史记录与「最近签到」结果（不影响账号与已保存的登录凭据）。',async ()=>{
+    try{
+      await api('/api/signin/log/clear',{method:'POST',body:'{}'});
+      toast('已清空签到日志','good'); loadSignin();
+    }catch(e){ toast('清空失败：'+e.message,'err'); }
+  },'清空');
 }
 async function signinRun(){
   toast('签到中，请稍候…','');

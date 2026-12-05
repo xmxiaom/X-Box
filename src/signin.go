@@ -61,10 +61,11 @@ type signinAccountResult struct {
 }
 
 type signinSummary struct {
-	CheckedIn bool        `json:"checkedIn,omitempty"`
-	Credits   interface{} `json:"credits,omitempty"`
-	Streak    interface{} `json:"streak,omitempty"`
-	Balance   interface{} `json:"balance,omitempty"`
+	CheckedIn   bool        `json:"checkedIn,omitempty"`
+	Credits     interface{} `json:"credits,omitempty"`     // 活动累计积分（checkin-activity-status）
+	Streak      interface{} `json:"streak,omitempty"`
+	Balance     interface{} `json:"balance,omitempty"`     // 官网「剩余积分」余额（get-user-resource-summary 的 TotalCredits）
+	BalanceNote string      `json:"balanceNote,omitempty"` // 余额查询失败原因（不影响签到）
 }
 
 type signinRunResult struct {
@@ -309,18 +310,77 @@ func wbStatusRaw(st map[string]interface{}, token string) signinSummary {
 	return s
 }
 
+// wbCreditBalance 查官网「剩余积分」余额（与签到活动累计积分是两套数据）。
+// TotalCredits 带小数、随模型调用消耗；需浏览器风格请求头，缺 Origin/Referer 会 403。
+func wbCreditBalance(token string) (interface{}, string) {
+	if token == "" {
+		return nil, ""
+	}
+	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+	last := ""
+	for _, host := range []string{"https://www.workbuddy.cn", "https://www.codebuddy.cn", "https://copilot.tencent.com"} {
+		status, d := signinPost(host+"/billing/meter/get-user-resource-summary", map[string]string{
+			"Content-Type":      "application/json",
+			"Accept":            "application/json, text/plain, */*",
+			"Origin":            "https://www.workbuddy.cn",
+			"Referer":           "https://www.workbuddy.cn/profile/plans-usage",
+			"User-Agent":        ua,
+			"Accept-Language":   "zh-CN,zh;q=0.9",
+			"X-Client-Platform": "web",
+			"X-Domain":          "www.workbuddy.cn",
+			"Authorization":     "Bearer " + token,
+		}, "{}")
+		if status != 200 || signinCode(d) != 0 {
+			last = fmt.Sprintf("HTTP %d code %d", status, signinCode(d))
+			continue
+		}
+		data, _ := d["data"].(map[string]interface{})
+		if data == nil {
+			last = "响应缺少 data"
+			continue
+		}
+		if v, ok := data["TotalCredits"]; ok {
+			return v, ""
+		}
+		// 兜底：Packages[].CycleRemainCapacity 求和
+		if packs, ok := data["Packages"].([]interface{}); ok && len(packs) > 0 {
+			sum := 0.0
+			got := false
+			for _, p := range packs {
+				if pm, ok := p.(map[string]interface{}); ok {
+					if f, ok := pm["CycleRemainCapacity"].(float64); ok {
+						sum += f
+						got = true
+					}
+				}
+			}
+			if got {
+				return sum, ""
+			}
+		}
+		last = "响应缺少 TotalCredits"
+	}
+	return nil, last
+}
+
 // wbStatus 查状态：有 token 直接查；查不到且有长效令牌则续期重试一次。
 func wbStatus(st map[string]interface{}) signinSummary {
 	tok := wbToken(st)
+	var s signinSummary
 	if tok != "" {
-		if s := wbStatusRaw(st, tok); s.Credits != nil || s.CheckedIn {
-			return s
+		s = wbStatusRaw(st, tok)
+	}
+	if s.Credits == nil && !s.CheckedIn {
+		if next, lr := wbRefresh(st); lr.OK {
+			tok = next
+			s = wbStatusRaw(st, tok)
 		}
 	}
-	if next, lr := wbRefresh(st); lr.OK {
-		return wbStatusRaw(st, next)
+	// 附官网剩余积分余额（失败不影响签到状态展示）
+	if tok != "" {
+		s.Balance, s.BalanceNote = wbCreditBalance(tok)
 	}
-	return signinSummary{}
+	return s
 }
 
 // wbCheckin 签到：优先用现有 token；失败且有长效令牌时续期重试一次（对齐 exe 行为）。
@@ -328,15 +388,20 @@ func wbCheckin(st map[string]interface{}) (signinResult, signinSummary) {
 	doCheckin := func(token string) (signinResult, bool) {
 		status, d := signinPost(wbAPIHost+"/v2/billing/meter/daily-checkin", wbAuthHeaders(st, token), "{}")
 		code := signinCode(d)
-		res := signinResult{OK: code == 0 || code == 10001, Code: code, Message: signinMsg(d), Already: code == 10001}
+		res := signinResult{OK: code == 0 || code == 10001, Code: code, Already: code == 10001}
 		// 401/令牌失效类错误才触发续期；签到成功或今日已签直接返回
 		retry := !res.OK && (status == 401 || code == 12153 || code == 1001 || code == 1002 || code == 401 || code == 403)
-		if res.Message == "" {
-			if res.OK {
-				res.Message = "签到成功"
+		// 文案归一化：成功/已签用统一中文，避免各平台返回的原文不一致（success / 今天已签到…）
+		if res.OK {
+			if res.Already {
+				res.Message = "今日已签，明天再来"
 			} else {
-				res.Message = fmt.Sprintf("签到失败（HTTP %d, code %d）", status, code)
+				res.Message = "签到成功"
 			}
+		} else if m := signinMsg(d); m != "" {
+			res.Message = m
+		} else {
+			res.Message = fmt.Sprintf("签到失败（HTTP %d, code %d）", status, code)
 		}
 		return res, retry
 	}
@@ -428,16 +493,20 @@ func traeCheckin(st map[string]interface{}) (signinResult, signinSummary) {
 		res := signinResult{
 			OK:      status < 400 && status > 0 && (code == 0 || code == 9004 || code == 9095),
 			Code:    code,
-			Message: signinMsg(d),
 			Already: code == 9004 || code == 9095,
 		}
 		retry := !res.OK && (code == 1001 || code == 1002 || code == 401 || code == 403 || status == 401)
-		if res.Message == "" {
-			if res.OK {
-				res.Message = "签到成功"
+		// 文案归一化：与 WorkBuddy 保持一致（success → 签到成功）
+		if res.OK {
+			if res.Already {
+				res.Message = "今日已签，明天再来"
 			} else {
-				res.Message = fmt.Sprintf("签到失败（HTTP %d, code %d）", status, code)
+				res.Message = "签到成功"
 			}
+		} else if m := signinMsg(d); m != "" {
+			res.Message = m
+		} else {
+			res.Message = fmt.Sprintf("签到失败（HTTP %d, code %d）", status, code)
 		}
 		return res, retry
 	}
@@ -459,8 +528,19 @@ func traeCheckin(st map[string]interface{}) (signinResult, signinSummary) {
 func (r *signinRuntime) handleList(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// 最近一次签到结果里按账号取线上状态（已签/未签），前端直接展示、无需逐行点按钮
+	type lastState struct {
+		checked bool
+		credits interface{}
+		balance interface{}
+	}
+	last := map[string]lastState{} // key: kind+"\x00"+label
+	for _, a := range r.lastRun.Accounts {
+		key := a.Kind + "\x00" + a.Label
+		last[key] = lastState{checked: a.Result.OK || a.Status.CheckedIn, credits: a.Status.Credits, balance: a.Status.Balance}
+	}
 	// 不把令牌下发给前端：state 仅保留非敏感字段
-	mask := func(k signinKind) []map[string]interface{} {
+	mask := func(kind string, k signinKind) []map[string]interface{} {
 		out := []map[string]interface{}{}
 		for _, it := range k.Items {
 			st := it.State
@@ -472,18 +552,93 @@ func (r *signinRuntime) handleList(w http.ResponseWriter, req *http.Request) {
 				}
 			}
 			nick := signinStateStr(st, "nickname", "nick")
-			out = append(out, map[string]interface{}{
+			row := map[string]interface{}{
 				"id": it.ID, "label": it.Label, "autoLabel": it.AutoLabel,
 				"logged": logged, "nickname": nick,
-			})
+			}
+			if ls, ok := last[kind+"\x00"+it.Label]; ok {
+				row["checkedIn"] = ls.checked
+				row["credits"] = ls.credits
+				row["balance"] = ls.balance
+			}
+			out = append(out, row)
 		}
 		return out
 	}
 	ok(w, map[string]interface{}{
-		"trae": map[string]interface{}{"active": r.accounts.Trae.Active, "items": mask(r.accounts.Trae)},
-		"wb":   map[string]interface{}{"active": r.accounts.Wb.Active, "items": mask(r.accounts.Wb)},
+		"trae":    map[string]interface{}{"active": r.accounts.Trae.Active, "items": mask("trae", r.accounts.Trae)},
+		"wb":      map[string]interface{}{"active": r.accounts.Wb.Active, "items": mask("wb", r.accounts.Wb)},
 		"history": r.history, "config": r.cfg, "lastRun": r.lastRun, "running": r.running,
 	})
+}
+
+// POST /api/signin/statusall 批量刷新所有账号线上状态（进页面/点刷新时调用，原子更新 lastRun 的状态）
+func (r *signinRuntime) handleStatusAll(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	trae := append([]signinAccount{}, r.accounts.Trae.Items...)
+	wb := append([]signinAccount{}, r.accounts.Wb.Items...)
+	r.mu.Unlock()
+	res := map[string]interface{}{}
+	results := []signinAccountResult{}
+	for i := range wb {
+		if signinStateStr(wb[i].State, "access_token", "token", "refresh_token", "refreshToken") == "" {
+			continue
+		}
+		sm := wbStatus(wb[i].State)
+		results = append(results, signinAccountResult{Label: wb[i].Label, Kind: "wb", Status: sm,
+			Result: signinResult{OK: sm.CheckedIn, Message: boolMsg(sm.CheckedIn, "今日已签", "今日未签")}})
+	}
+	for i := range trae {
+		if signinStateStr(trae[i].State, "token") == "" {
+			continue
+		}
+		sm := traeStatus(trae[i].State)
+		results = append(results, signinAccountResult{Label: trae[i].Label, Kind: "trae", Status: sm,
+			Result: signinResult{OK: sm.CheckedIn, Message: boolMsg(sm.CheckedIn, "今日已签", "今日未签")}})
+	}
+	// 回写轮换令牌
+	r.mu.Lock()
+	for i := range wb {
+		if acc := r.findAccount("wb", wb[i].ID); acc != nil {
+			acc.State = wb[i].State
+		}
+	}
+	for i := range trae {
+		if acc := r.findAccount("trae", trae[i].ID); acc != nil {
+			acc.State = trae[i].State
+		}
+	}
+	r.saveAccounts()
+	// 只更新状态，不改写历史（避免把"查状态"当成一次签到记录）
+	if r.lastRun.At != "" {
+		for i := range r.lastRun.Accounts {
+			for _, nr := range results {
+				if r.lastRun.Accounts[i].Kind == nr.Kind && r.lastRun.Accounts[i].Label == nr.Label {
+					r.lastRun.Accounts[i].Status = nr.Status
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+	res["accounts"] = results
+	ok(w, res)
+}
+
+func boolMsg(b bool, yes, no string) string {
+	if b {
+		return yes
+	}
+	return no
+}
+
+// POST /api/signin/log/clear 清空签到记录（历史 + 最近结果）
+func (r *signinRuntime) handleLogClear(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.history = map[string]interface{}{}
+	r.lastRun = signinRunResult{}
+	_ = signinWriteJSON(r.path("history.json"), r.history)
+	ok(w, map[string]interface{}{"ok": true})
 }
 
 func signinBody(r *http.Request) map[string]interface{} {
@@ -749,23 +904,9 @@ func (r *signinRuntime) mergePayload(payload map[string]interface{}) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	added := 0
-	// 顶层 trae/wb（v2 单账号）
-	for _, kind := range []string{"trae", "wb"} {
-		if obj, ok := payload[kind].(map[string]interface{}); ok {
-			st := map[string]interface{}{}
-			for k, v := range obj {
-				if s, ok := v.(string); ok && s != "" {
-					st[k] = s
-				}
-			}
-			if signinStateStr(st, "token", "access_token", "refresh_token", "refreshToken") != "" {
-				if r.mergeState(kind, "账号 1", st) {
-					added++
-				}
-			}
-		}
-	}
-	// 多账号 accounts（v3）
+	// 先处理多账号 accounts（v3，完整）。exe 的密钥包会同时带顶层 trae/wb（当前账号）
+	// 和 accounts（全部账号），两者是同一账号 → 必须先处理 accounts，顶层只做兜底。
+	accCount := map[string]int{}
 	if accs, ok := payload["accounts"].(map[string]interface{}); ok {
 		for _, kind := range []string{"trae", "wb"} {
 			items, _ := accs[kind].([]interface{})
@@ -790,6 +931,27 @@ func (r *signinRuntime) mergePayload(payload map[string]interface{}) int {
 					label = "账号"
 				}
 				if r.mergeState(kind, label, st) {
+					added++
+				}
+				accCount[kind]++
+			}
+		}
+	}
+	// 顶层 trae/wb（v2 单账号兼容）：仅当该平台在 accounts 里没有任何账号时兜底，
+	// 否则会与 accounts 里的同一账号重复（表现为「1 个账号显示 2 行」）。
+	for _, kind := range []string{"trae", "wb"} {
+		if accCount[kind] > 0 {
+			continue
+		}
+		if obj, ok := payload[kind].(map[string]interface{}); ok {
+			st := map[string]interface{}{}
+			for k, v := range obj {
+				if s, ok := v.(string); ok && s != "" {
+					st[k] = s
+				}
+			}
+			if signinStateStr(st, "token", "access_token", "refresh_token", "refreshToken") != "" {
+				if r.mergeState(kind, "账号 1", st) {
 					added++
 				}
 			}
