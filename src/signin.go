@@ -1079,12 +1079,11 @@ func (r *signinRuntime) handleExport(w http.ResponseWriter, req *http.Request) {
 			"magic": signinBundleMagic, "v": 3,
 			"data": base64.StdEncoding.EncodeToString(b),
 		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(out)
+		// 用 ok 包一层（前端统一按 {ok:true} 判定成功）；导出的文件本体仍是纯净格式
+		ok(w, map[string]interface{}{"export": out})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(r.accounts)
+	ok(w, map[string]interface{}{"export": r.accounts})
 }
 
 // ============ 定时调度 ============

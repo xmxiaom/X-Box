@@ -2780,13 +2780,15 @@ function signinImport(){
 }
 async function signinExport(type){
   try{
-    const url = '/api/signin/export?type='+encodeURIComponent(type);
-    const r = await fetch(url);
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    const blob = await r.blob();
+    // 必须走隧道（直连 /api/ 会被网关 404）；导出内容随响应体返回，不受 URL 长度限制
+    const j = await api('/api/signin/export?type='+encodeURIComponent(type), {timeoutMs:30000});
+    const out = j.export;
+    if(!out) throw new Error('返回内容为空');
+    const blob = new Blob([JSON.stringify(out, null, 2)], {type:'application/json'});
     const name = type==='bundle' ? 'X-Box签到密钥.keys.json' : 'signin-accounts.json';
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+    toast('已导出 '+name,'good');
   }catch(e){ toast('导出失败：'+e.message,'err'); }
 }
 document.getElementById('proc-hide-kernel').addEventListener('change', function(){ hideKernelThreads=this.checked; renderProcs(); });
