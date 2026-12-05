@@ -456,7 +456,63 @@ func traeStatus(st map[string]interface{}) signinSummary {
 		s.Credits = v
 	}
 	_ = signinCode(d)
+	// 附积分余额（额度明细），与「活动积分」区分
+	s.Balance, s.BalanceNote = traeCreditBalance(st)
 	return s
+}
+
+// traeCreditBalance 查 TRAE 积分余额（额度）：
+// 优先 usage_summary(total_amount-consumed_amount)，兜底 user_entitlement_pack_list 求和。
+func traeCreditBalance(st map[string]interface{}) (interface{}, string) {
+	status, d := signinPost(traeAPIHost+"/trae/api/v2/pay/user_current_entitlement_list", traeHeaders(st), `{"require_usage":true}`)
+	if status < 0 {
+		return nil, "网络错误"
+	}
+	if status >= 400 {
+		return nil, fmt.Sprintf("HTTP %d", status)
+	}
+	root, _ := d["data"].(map[string]interface{})
+	if root == nil {
+		root = d
+	}
+	// usage_summary：总额度 - 已用
+	if us, ok := root["usage_summary"].(map[string]interface{}); ok {
+		total, _ := us["total_amount"].(float64)
+		used, _ := us["consumed_amount"].(float64)
+		if total > 0 {
+			return round2(total - used), ""
+		}
+	}
+	// 兜底：各套餐额度 - 已用
+	if packs, ok := root["user_entitlement_pack_list"].([]interface{}); ok {
+		sum := 0.0
+		found := false
+		for _, p := range packs {
+			pm, ok := p.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			base, _ := pm["entitlement_base_info"].(map[string]interface{})
+			quota, _ := base["quota"].(map[string]interface{})
+			limit, _ := quota["credits_limit"].(float64)
+			usage, _ := pm["usage"].(map[string]interface{})
+			used, _ := usage["credits_amount"].(float64)
+			if limit > 0 {
+				found = true
+				if limit-used > 0 {
+					sum += limit - used
+				}
+			}
+		}
+		if found {
+			return round2(sum), ""
+		}
+	}
+	return nil, "响应缺少额度数据"
+}
+
+func round2(v float64) float64 {
+	return float64(int(v*100+0.5)) / 100
 }
 
 // traeRefresh 用 refreshToken 换新 token（旧端点；轮换链，成功后必须落盘新值）。
