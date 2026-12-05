@@ -677,7 +677,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
               <h3>签到设置</h3>
               <div class="form-row" style="max-width:420px"><label>每日定时签到时间（HH:MM，留空表示不定时）</label><input type="text" id="signin-time" placeholder="如 08:30"></div>
               <button class="btn btn-primary btn-sm" onclick="signinSaveConfig()">保存设置</button>
-              <div style="margin-top:10px;font-size:12px;color:var(--text3)">签到凭据与 Windows 版「双签到助手」通用：可在 exe 里导出密钥包，在此导入即可继续签到。登录二维码/客户端解密需在 Windows 完成。</div>
+              <div style="margin-top:10px;font-size:12px;color:var(--text3)">签到凭据与 Windows 版「双签到助手」通用：可导入 JSON 密钥包继续签到，导出的密钥包也能被 Windows 版导入。登录二维码/客户端解密需在 Windows 完成。</div>
             </div>
             <div class="card">
               <h3>最近签到 <span class="h-action"><span id="signin-lastrun" style="font-size:12px;color:var(--text3)"></span></span></h3>
@@ -937,7 +937,7 @@ async function apiOnce(path, opts) {
   return navApi(path, opts, opts.timeoutMs);
 }
 // XHR 通道（ES2017 主脚本用）：10 秒超时；err.transport 标记传输失败（供通道回退判断）
-function xhrApi(url, method, timeoutMs){
+function xhrApi(url, method, timeoutMs, body){
   return new Promise((resolve, reject) => {
     try{
       const xhr = new XMLHttpRequest();
@@ -947,6 +947,7 @@ function xhrApi(url, method, timeoutMs){
       // 否则浏览器/网关会缓存首个响应（如 /api/sync/list 的进度快照），轮询永远拿到旧值
       xhr.setRequestHeader('Cache-Control', 'no-cache');
       xhr.setRequestHeader('Pragma', 'no-cache');
+      if(body != null) xhr.setRequestHeader('Content-Type', 'application/json');
       xhr.onreadystatechange = function(){
         if(xhr.readyState !== 4) return;
         if(xhr.status === 200){
@@ -967,8 +968,73 @@ function xhrApi(url, method, timeoutMs){
       };
       xhr.ontimeout = function(){ const e = new Error('TIMEOUT'); e.transport = true; reject(e); };
       xhr.onerror = function(){ const e = new Error('网络错误'); e.transport = true; reject(e); };
-      xhr.send();
+      xhr.send(body != null ? body : null);
     }catch(e){ e.transport = true; reject(e); }
+  });
+}
+// apiBig：大请求体专用通道。__x 会把 body 编进 URL，密钥包/配置导入等大载荷
+// 会超过请求行长度上限（HTTP 414）；这里只把路径放 query（__p），body 走 POST 请求体。
+// 依次尝试 XHR → fetch → 表单导航（formBridge 的 _body）。
+async function apiBig(path, bodyStr, timeoutMs){
+  timeoutMs = timeoutMs || 30000;
+  const url = '?__p=' + encodeURIComponent(path);
+  if(apiChannel === 'xhr'){
+    try{ return await xhrApi(url, 'POST', timeoutMs, bodyStr); }
+    catch(e){ if(e.transport) switchChannel('fetch'); else throw e; }
+  }
+  if(apiChannel === 'fetch'){
+    let r;
+    try{
+      r = await Promise.race([
+        fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:bodyStr, cache:'no-store'}),
+        new Promise((_, rej) => { const e = new Error('TIMEOUT'); e.transport = true; setTimeout(() => rej(e), timeoutMs); })
+      ]);
+    }catch(e){ e.transport = true; switchChannel('nav'); return apiBigNav(path, bodyStr, timeoutMs); }
+    if(!r.ok){
+      let msg = '请求失败（HTTP ' + r.status + '）';
+      try{ const j = await r.json(); if(j && j.error) msg = j.error; }catch(e){}
+      if(r.status >= 500){ const er = new Error(msg); er.transport = true; throw er; }
+      throw new Error(msg);
+    }
+    let j; try{ j = await r.json(); }catch(e){ const er = new Error('响应解析失败'); er.transport = true; throw er; }
+    if(!j.ok) throw new Error(j.error || '请求失败');
+    return j;
+  }
+  return apiBigNav(path, bodyStr, timeoutMs);
+}
+// 导航通道大体：隐藏 iframe 表单 POST 到 /?__p=path，body 放 _body（formBridge 还原）
+function apiBigNav(path, bodyStr, timeoutMs){
+  timeoutMs = timeoutMs || 30000;
+  return new Promise((resolve, reject) => {
+    const id = 'bigf' + (navSeq++);
+    const frame = document.createElement('iframe');
+    frame.id = id; frame.name = id;
+    frame.style.cssText = 'display:none;width:0;height:0;border:0';
+    let done = false;
+    const cleanup = () => setTimeout(() => { try{ frame.remove(); }catch(e){} }, 0);
+    const timer = setTimeout(() => { if(done) return; done = true; const e = new Error('TIMEOUT'); e.transport = true; reject(e); cleanup(); }, timeoutMs);
+    frame.onload = () => {
+      if(done) return; done = true; clearTimeout(timer);
+      try{
+        const text = (frame.contentDocument && frame.contentDocument.body) ? frame.contentDocument.body.textContent : '';
+        const j = JSON.parse(text);
+        if(j && j.ok) resolve(j); else reject(new Error((j && j.error) || '请求失败'));
+      }catch(e){ const er = new Error('响应解析失败'); er.transport = true; reject(er); }
+      cleanup();
+    };
+    frame.onerror = () => { if(done) return; done = true; clearTimeout(timer); const e = new Error('网络错误'); e.transport = true; reject(e); cleanup(); };
+    document.body.appendChild(frame);
+    const form = document.createElement('form');
+    form.method = 'POST';
+    form.action = '?__p=' + encodeURIComponent(path) + '&_t=' + Date.now();
+    form.target = id;
+    form.style.display = 'none';
+    const inp = document.createElement('input');
+    inp.type = 'hidden'; inp.name = '_body'; inp.value = bodyStr;
+    form.appendChild(inp);
+    document.body.appendChild(form);
+    form.submit();
+    setTimeout(() => { try{ form.remove(); }catch(e){} }, 1000);
   });
 }
 // ---- 隧道编解码（ES5 安全，挂 window；面板无登录态，仅承载方法/路径/载荷）----
@@ -2396,7 +2462,7 @@ function cfgImportFile(input){
         const btn = document.getElementById('btn-cfg-import');
         if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 导入中…'; }
         try{
-          const j = await api('/api/config/import', {method:'POST', body:JSON.stringify({configs:doc.configs})});
+          const j = await apiBig('/api/config/import', JSON.stringify({configs:doc.configs}), 60000); // 大载荷走 __p 通道，避免 414
           const done = Object.keys(j.imported||{}).map(k=>CFG_NAMES[k]||k).join('、');
           const box = document.getElementById('cfg-import-result');
           if(box) box.innerHTML = `<div class="warn-box" style="background:var(--success-light,#e8f7ee);border-color:#BFE5CD;color:#1a6b3c">✅ 已导入：${esc(done)}（${esc(new Date().toLocaleString())}）</div>`;
@@ -2567,7 +2633,7 @@ async function loadSignin(){
 }
 function signinRows(kind, list){
   const name = kind==='wb'?'WorkBuddy':'TRAE';
-  if(!list || !list.length) return `<tr><td colspan="5" style="color:var(--text3);text-align:center">暂无${name}账号，点上方添加或从 Windows 版导入密钥包</td></tr>`;
+  if(!list || !list.length) return `<tr><td colspan="5" style="color:var(--text3);text-align:center">暂无${name}账号，点上方添加或导入 JSON 密钥包</td></tr>`;
   return list.map(a=>{
     const logged = a.logged ? '<span class="badge badge-green"><span class="dot"></span>已配置</span>' : '<span class="badge badge-orange"><span class="dot"></span>待登录</span>';
     return `<tr>
@@ -2668,7 +2734,7 @@ function signinImport(){
       try{ JSON.parse(content); }catch(e){ toast('不是有效的 JSON','err'); return; }
       confirmDialog('导入签到密钥','将把文件中的账号登录态合并到当前列表（同名账号覆盖）。',async ()=>{
         try{
-          const j = await api('/api/signin/import',{method:'POST',body:JSON.stringify({content})});
+          const j = await apiBig('/api/signin/import', JSON.stringify({content}), 60000); // 大载荷走 __p 通道，避免 URL 超长 414
           toast(j.message||'导入成功','good'); loadSignin();
         }catch(e){ toast('导入失败：'+e.message,'err'); }
       },'导入');

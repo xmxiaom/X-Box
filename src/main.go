@@ -37,7 +37,7 @@ import (
 var indexHTML []byte
 
 const (
-	version = "1.3.112"
+	version = "1.3.113"
 	// 面板监听策略：生产形态只监听 fnOS 统一网关 unix socket（XBOX_SOCKET），
 	// 登录态由网关注入；不监听任何 TCP 端口。仅 XBOX_DEV=1 时开 127.0.0.1 回环
 	// 端口供本地开发/自动化测试。请勿改为 ":8899" 通配绑定。
@@ -289,6 +289,21 @@ func lanIPv4() string {
 func tunnelBridge(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
+			// 大请求体通道：?__p=/api/xxx 只把「路径」放 URL，body 走真实请求体。
+			// __x 会把整个 body base64 编进 URL，密钥包/配置导入这类大载荷会超
+			// 请求行长度上限（HTTP 414）。此分支仅改写路径，body 原样透传。
+			if p := r.URL.Query().Get("__p"); p != "" && r.Method == http.MethodPost {
+				if u, perr := url.Parse(p); perr == nil && strings.HasPrefix(u.Path, "/api/") {
+					r2 := r.Clone(r.Context())
+					r2.URL.Path = u.Path
+					r2.URL.RawQuery = u.RawQuery
+					if r2.Header.Get("Content-Type") == "" {
+						r2.Header.Set("Content-Type", "application/json")
+					}
+					next.ServeHTTP(w, r2)
+					return
+				}
+			}
 			if t := r.URL.Query().Get("__x"); t != "" {
 				var tp struct {
 					M   string `json:"m"`
