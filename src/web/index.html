@@ -2421,7 +2421,7 @@ async function pollDownload(url, name, toPC, transFail){
   if(btn){ btn.disabled = false; btn.innerHTML = '⬇️ 下载更新（'+name+'）'; }
 }
 /* ---------- 配置备份：导出 / 导入 ---------- */
-const CFG_NAMES = {ddns:'DDNS 配置', cloudSync:'网盘同步任务', speedtestNodes:'自定义测速节点', media:'媒体管理任务'};
+const CFG_NAMES = {ddns:'DDNS 配置', cloudSync:'网盘同步任务', speedtestNodes:'自定义测速节点', media:'媒体管理任务', signin:'签到助手（账号与登录凭据）'};
 async function cfgExport(){
   const btn = document.getElementById('btn-cfg-export');
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 导出中…'; }
