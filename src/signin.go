@@ -72,6 +72,8 @@ type signinSummary struct {
 	Streak      interface{} `json:"streak,omitempty"`
 	Balance     interface{} `json:"balance,omitempty"`     // 官网「剩余积分」余额（get-user-resource-summary 的 TotalCredits）
 	BalanceNote string      `json:"balanceNote,omitempty"` // 余额查询失败原因（不影响签到）
+	// Err 非空表示「状态查询失败」（令牌失效/网络问题），前端应显示查询失败而非「未签」
+	Err string `json:"err,omitempty"`
 }
 
 type signinRunResult struct {
@@ -93,7 +95,10 @@ type signinRuntime struct {
 	cfg     signinConfig
 	running bool
 	lastRun signinRunResult
-	stop    chan struct{}
+	// statusCache：最近一次「查状态」结果（key: kind+"\x00"+label）。
+	// 与 lastRun 分开存放，使从未签到的账号也能显示线上已签/未签。
+	statusCache map[string]signinSummary
+	stop        chan struct{}
 }
 
 var signin *signinRuntime
@@ -102,9 +107,10 @@ var signin *signinRuntime
 
 func initSignin(dataDir string) {
 	r := &signinRuntime{
-		dir:     filepath.Join(dataDir, "signin"),
-		history: map[string]interface{}{},
-		stop:    make(chan struct{}),
+		dir:         filepath.Join(dataDir, "signin"),
+		history:     map[string]interface{}{},
+		statusCache: map[string]signinSummary{},
+		stop:        make(chan struct{}),
 	}
 	_ = os.MkdirAll(r.dir, 0o700) // 凭据目录收紧权限
 	r.load()
@@ -138,8 +144,12 @@ func (r *signinRuntime) load() {
 	_ = signinReadJSON(r.path("accounts.json"), &r.accounts)
 	_ = signinReadJSON(r.path("history.json"), &r.history)
 	_ = signinReadJSON(r.path("config.json"), &r.cfg)
+	_ = signinReadJSON(r.path("status.json"), &r.statusCache) // 上次查到的线上状态（重启后可继续显示）
 	if r.history == nil {
 		r.history = map[string]interface{}{}
+	}
+	if r.statusCache == nil {
+		r.statusCache = map[string]signinSummary{}
 	}
 	// 兼容修正：确保两个 kind 都有 items（nil 数组前端会渲染成 null）
 	if r.accounts.Trae.Items == nil {
@@ -150,9 +160,19 @@ func (r *signinRuntime) load() {
 	}
 }
 
-func (r *signinRuntime) saveAccounts() { _ = signinWriteJSON(r.path("accounts.json"), r.accounts) }
-func (r *signinRuntime) saveHistory()  { _ = signinWriteJSON(r.path("history.json"), r.history) }
-func (r *signinRuntime) saveConfig()   { _ = signinWriteJSON(r.path("config.json"), r.cfg) }
+// statusCachePut 安全写入状态缓存（调用方需持有 r.mu）；map 未初始化时自动建立，
+// 避免绕开 load() 的路径（如测试构造）出现 nil map panic。
+func (r *signinRuntime) statusCachePut(key string, sm signinSummary) {
+	if r.statusCache == nil {
+		r.statusCache = map[string]signinSummary{}
+	}
+	r.statusCache[key] = sm
+}
+
+func (r *signinRuntime) saveAccounts()    { _ = signinWriteJSON(r.path("accounts.json"), r.accounts) }
+func (r *signinRuntime) saveHistory()     { _ = signinWriteJSON(r.path("history.json"), r.history) }
+func (r *signinRuntime) saveConfig()      { _ = signinWriteJSON(r.path("config.json"), r.cfg) }
+func (r *signinRuntime) saveStatusCache() { _ = signinWriteJSON(r.path("status.json"), r.statusCache) }
 
 func signinNewID() string {
 	b := make([]byte, 4)
@@ -289,6 +309,12 @@ func wbStatusRaw(st map[string]interface{}, token string) signinSummary {
 	s := signinSummary{}
 	status, d := signinPost(wbAPIHost+"/v2/billing/meter/checkin-activity-status", wbAuthHeaders(st, token), "{}")
 	if status != 200 || signinCode(d) != 0 {
+		// 标记为「查询失败」，避免把令牌失效显示成「今日未签」
+		if status == 401 || status == 403 {
+			s.Err = "登录已失效，需重新登录"
+		} else {
+			s.Err = fmt.Sprintf("查询失败（HTTP %d）", status)
+		}
 		return s
 	}
 	data, _ := d["data"].(map[string]interface{})
@@ -449,6 +475,13 @@ func traeStatus(st map[string]interface{}) signinSummary {
 	status, d := signinPost(traeAPIHost+"/trae/api/v2/ug/checkin_credits/status", traeHeaders(st), `{"req_source":1}`)
 	s := signinSummary{}
 	if status >= 400 || status < 0 {
+		if status == 401 || status == 403 {
+			s.Err = "登录已失效，需重新登录"
+		} else if status < 0 {
+			s.Err = "网络错误"
+		} else {
+			s.Err = fmt.Sprintf("查询失败（HTTP %d）", status)
+		}
 		return s
 	}
 	data, _ := d["data"].(map[string]interface{})
@@ -710,22 +743,9 @@ func traeCheckin(st map[string]interface{}) (signinResult, signinSummary) {
 
 // ============ API handlers ============
 
-// GET /api/signin/list
-func (r *signinRuntime) handleList(w http.ResponseWriter, req *http.Request) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	// 最近一次签到结果里按账号取线上状态（已签/未签），前端直接展示、无需逐行点按钮
-	type lastState struct {
-		checked bool
-		credits interface{}
-		balance interface{}
-	}
-	last := map[string]lastState{} // key: kind+"\x00"+label
-	for _, a := range r.lastRun.Accounts {
-		key := a.Kind + "\x00" + a.Label
-		last[key] = lastState{checked: a.Result.OK || a.Status.CheckedIn, credits: a.Status.Credits, balance: a.Status.Balance}
-	}
-	// 不把令牌下发给前端：state 仅保留非敏感字段
+// buildListPayload 组装列表响应（调用方需持有 r.mu）。状态来源优先级：
+// statusCache（最近一次查状态，含从未签到过的账号）→ lastRun（上次签到结果）。
+func (r *signinRuntime) buildListPayload() map[string]interface{} {
 	mask := func(kind string, k signinKind) []map[string]interface{} {
 		out := []map[string]interface{}{}
 		for _, it := range k.Items {
@@ -737,81 +757,125 @@ func (r *signinRuntime) handleList(w http.ResponseWriter, req *http.Request) {
 					break
 				}
 			}
-			nick := signinStateStr(st, "nickname", "nick")
+			key := kind + "\x00" + it.Label
 			row := map[string]interface{}{
 				"id": it.ID, "label": it.Label, "autoLabel": it.AutoLabel,
-				"logged": logged, "nickname": nick,
+				"logged": logged, "nickname": signinStateStr(st, "nickname", "nick"),
 			}
 			// TRAE：是否具备自动续签所需的设备密钥（只回布尔，不泄露密钥内容）
 			if kind == "trae" {
 				row["hasDeviceKeys"] = signinHasDeviceKeys(st)
 			}
-			if ls, ok := last[kind+"\x00"+it.Label]; ok {
-				row["checkedIn"] = ls.checked
-				row["credits"] = ls.credits
-				row["balance"] = ls.balance
+			// 状态：先看查状态缓存，再看上次签到结果
+			if sm, ok := r.statusCache[key]; ok {
+				if sm.Err != "" {
+					row["statusErr"] = sm.Err
+				} else {
+					row["checkedIn"] = sm.CheckedIn
+				}
+				if sm.Credits != nil {
+					row["credits"] = sm.Credits
+				}
+				if sm.Balance != nil {
+					row["balance"] = sm.Balance
+				}
+			} else {
+				for _, a := range r.lastRun.Accounts {
+					if a.Kind == kind && a.Label == it.Label {
+						row["checkedIn"] = a.Result.OK || a.Status.CheckedIn
+						if a.Status.Credits != nil {
+							row["credits"] = a.Status.Credits
+						}
+						if a.Status.Balance != nil {
+							row["balance"] = a.Status.Balance
+						}
+						break
+					}
+				}
 			}
 			out = append(out, row)
 		}
 		return out
 	}
-	ok(w, map[string]interface{}{
+	return map[string]interface{}{
 		"trae":    map[string]interface{}{"active": r.accounts.Trae.Active, "items": mask("trae", r.accounts.Trae)},
 		"wb":      map[string]interface{}{"active": r.accounts.Wb.Active, "items": mask("wb", r.accounts.Wb)},
 		"history": r.history, "config": r.cfg, "lastRun": r.lastRun, "running": r.running,
-	})
+	}
 }
 
-// POST /api/signin/statusall 批量刷新所有账号线上状态（进页面/点刷新时调用，原子更新 lastRun 的状态）
+// GET /api/signin/list
+func (r *signinRuntime) handleList(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ok(w, r.buildListPayload())
+}
+
+// POST /api/signin/statusall 批量查询所有账号线上状态（进页面/点「刷新」时调用）。
+// 结果写入 statusCache 并落盘（不受是否签到过影响），随后直接返回完整列表，前端无需二次请求。
 func (r *signinRuntime) handleStatusAll(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	trae := append([]signinAccount{}, r.accounts.Trae.Items...)
 	wb := append([]signinAccount{}, r.accounts.Wb.Items...)
 	r.mu.Unlock()
-	res := map[string]interface{}{}
-	results := []signinAccountResult{}
+
+	// 并发查询各账号（串行时多账号会明显慢），结果按 index 回填
+	type qr struct {
+		kind string
+		idx  int
+		sm   signinSummary
+	}
+	type job struct {
+		kind string
+		idx  int
+		st   map[string]interface{}
+	}
+	jobs := []job{}
 	for i := range wb {
-		if signinStateStr(wb[i].State, "access_token", "token", "refresh_token", "refreshToken") == "" {
-			continue
+		if signinStateStr(wb[i].State, "access_token", "token", "refresh_token", "refreshToken") != "" {
+			jobs = append(jobs, job{"wb", i, wb[i].State})
 		}
-		sm := wbStatus(wb[i].State)
-		results = append(results, signinAccountResult{Label: wb[i].Label, Kind: "wb", Status: sm,
-			Result: signinResult{OK: sm.CheckedIn, Message: boolMsg(sm.CheckedIn, "今日已签", "今日未签")}})
 	}
 	for i := range trae {
-		if signinStateStr(trae[i].State, "token") == "" {
-			continue
+		if signinStateStr(trae[i].State, "token") != "" {
+			jobs = append(jobs, job{"trae", i, trae[i].State})
 		}
-		sm := traeStatus(trae[i].State)
-		results = append(results, signinAccountResult{Label: trae[i].Label, Kind: "trae", Status: sm,
-			Result: signinResult{OK: sm.CheckedIn, Message: boolMsg(sm.CheckedIn, "今日已签", "今日未签")}})
 	}
-	// 回写轮换令牌
+	ch := make(chan qr, len(jobs))
+	for _, j := range jobs {
+		go func(j job) {
+			var sm signinSummary
+			if j.kind == "wb" {
+				sm = wbStatus(j.st)
+			} else {
+				sm = traeStatus(j.st)
+			}
+			ch <- qr{j.kind, j.idx, sm}
+		}(j)
+	}
+
 	r.mu.Lock()
-	for i := range wb {
-		if acc := r.findAccount("wb", wb[i].ID); acc != nil {
-			acc.State = wb[i].State
-		}
-	}
-	for i := range trae {
-		if acc := r.findAccount("trae", trae[i].ID); acc != nil {
-			acc.State = trae[i].State
-		}
-	}
-	r.saveAccounts()
-	// 只更新状态，不改写历史（避免把"查状态"当成一次签到记录）
-	if r.lastRun.At != "" {
-		for i := range r.lastRun.Accounts {
-			for _, nr := range results {
-				if r.lastRun.Accounts[i].Kind == nr.Kind && r.lastRun.Accounts[i].Label == nr.Label {
-					r.lastRun.Accounts[i].Status = nr.Status
-				}
+	for range jobs {
+		got := <-ch
+		var label string
+		if got.kind == "wb" {
+			label = wb[got.idx].Label
+			if acc := r.findAccount("wb", wb[got.idx].ID); acc != nil {
+				acc.State = wb[got.idx].State // 回写轮换令牌
+			}
+		} else {
+			label = trae[got.idx].Label
+			if acc := r.findAccount("trae", trae[got.idx].ID); acc != nil {
+				acc.State = trae[got.idx].State
 			}
 		}
+		r.statusCachePut(got.kind+"\x00"+label, got.sm)
 	}
+	r.saveAccounts()
+	r.saveStatusCache()
+	payload := r.buildListPayload()
 	r.mu.Unlock()
-	res["accounts"] = results
-	ok(w, res)
+	ok(w, payload)
 }
 
 func boolMsg(b bool, yes, no string) string {
@@ -827,7 +891,9 @@ func (r *signinRuntime) handleLogClear(w http.ResponseWriter, req *http.Request)
 	defer r.mu.Unlock()
 	r.history = map[string]interface{}{}
 	r.lastRun = signinRunResult{}
+	r.statusCache = map[string]signinSummary{} // 日志清空，状态缓存一并清掉（点刷新可重新查）
 	_ = signinWriteJSON(r.path("history.json"), r.history)
+	r.saveStatusCache()
 	ok(w, map[string]interface{}{"ok": true})
 }
 
@@ -894,6 +960,12 @@ func (r *signinRuntime) handleAccountDel(w http.ResponseWriter, req *http.Reques
 	if len(items) == len(k.Items) {
 		fail(w, http.StatusBadRequest, "账号不存在"); return
 	}
+	// 一并清掉该账号的状态缓存，避免同名新账号继承旧状态
+	for _, it := range k.Items {
+		if it.ID == id {
+			delete(r.statusCache, kind+"\x00"+it.Label)
+		}
+	}
 	k.Items = items
 	if k.Active == id {
 		k.Active = ""
@@ -902,6 +974,7 @@ func (r *signinRuntime) handleAccountDel(w http.ResponseWriter, req *http.Reques
 		}
 	}
 	r.saveAccounts()
+	r.saveStatusCache()
 	ok(w, map[string]interface{}{"ok": true})
 }
 
@@ -1004,6 +1077,15 @@ func (r *signinRuntime) runOnce() signinRunResult {
 		delete(r.history, keys[i])
 	}
 	r.saveHistory()
+	// 签到结果同步进状态缓存，使列表立即反映最新「线上已签」与余额
+	for _, a := range res.Accounts {
+		sm := a.Status
+		if sm.CheckedIn || a.Result.OK {
+			sm.CheckedIn = true
+		}
+		r.statusCachePut(a.Kind+"\x00"+a.Label, sm)
+	}
+	r.saveStatusCache()
 	r.lastRun = res
 	r.running = false
 	r.mu.Unlock()

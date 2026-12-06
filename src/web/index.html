@@ -654,7 +654,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
       <!-- 签到助手（多页面，仿进程管理） -->
       <div class="page sticky-page" id="page-signin">
         <div class="sticky-head">
-          <div class="page-head"><h2>签到助手</h2><span class="sub" id="signin-sub"></span><div class="spacer"></div><button class="btn btn-primary btn-sm" onclick="loadSignin()">刷新</button><button class="btn btn-outline btn-sm" style="margin-left:8px" onclick="signinRun()">立即签到</button></div>
+          <div class="page-head"><h2>签到助手</h2><span class="sub" id="signin-sub"></span><div class="spacer"></div><button class="btn btn-primary btn-sm" id="signin-refresh-btn" onclick="signinRefreshNow(event)">刷新</button><button class="btn btn-outline btn-sm" style="margin-left:8px" onclick="signinRun()">立即签到</button></div>
           <div class="card" style="margin-bottom:14px">
             <div class="chips" id="signin-tabs" style="margin-bottom:0">
               <div class="chip active" data-t="ai">🤖 AI积分签到</div>
@@ -2623,15 +2623,18 @@ function signinSwitch(t){
 document.getElementById('signin-tabs').addEventListener('click', e=>{
   const c = e.target.closest('.chip'); if(!c) return; signinSwitch(c.dataset.t);
 });
-async function loadSignin(){
+// autoStatus=true 时顺带异步刷新线上状态；「刷新」按钮传 false 由自己控制节奏
+async function loadSignin(autoStatus){
   try{
     const j = await api('/api/signin/list');
     signinData = j;
     renderSignin();
     const t = document.getElementById('signin-time'); if(t && document.activeElement!==t) t.value = (j.config&&j.config.checkin_time)||'';
-    // 自动刷新线上签到状态（异步，不阻塞列表首屏；无账号或全部未配置时跳过）
-    const total = ((j.wb&&j.wb.items)||[]).length + ((j.trae&&j.trae.items)||[]).length;
-    if(total>0 && signinHasLogged(j)) signinRefreshStatus();
+    if(autoStatus !== false){
+      // 自动刷新线上签到状态（异步，不阻塞列表首屏；无账号或全部未配置时跳过）
+      const total = ((j.wb&&j.wb.items)||[]).length + ((j.trae&&j.trae.items)||[]).length;
+      if(total>0 && signinHasLogged(j)) signinRefreshStatus();
+    }
   }catch(e){ toast('加载签到数据失败：'+e.message,'err'); }
 }
 function fmtCredit(v){
@@ -2644,10 +2647,23 @@ function signinHasLogged(j){
 }
 async function signinRefreshStatus(){
   try{
-    await api('/api/signin/statusall',{method:'POST',body:'{}',timeoutMs:60000});
-    const j = await api('/api/signin/list');
+    // statusall 直接返回完整列表，无需二次请求
+    const j = await api('/api/signin/statusall',{method:'POST',body:'{}',timeoutMs:90000});
     signinData = j; renderSignin();
-  }catch(e){ /* 状态查询失败不打扰用户，列表保留上次结果 */ }
+    return true;
+  }catch(e){ /* 状态查询失败不打扰用户，列表保留上次结果 */ return false; }
+}
+// 「刷新」按钮：先拉列表（快），再查线上状态（慢，带 loading 反馈）
+async function signinRefreshNow(ev){
+  const btn = (ev && ev.currentTarget) || document.getElementById('signin-refresh-btn');
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin spin-dark"></span> 刷新中…'; }
+  try{
+    await loadSignin(false); // 立即重绘账号与上次签到，避免等待
+    const ok = await signinRefreshStatus();
+    if(!ok) toast('状态查询失败，已显示上次结果','err');
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = '刷新'; }
+  }
 }
 function signinRows(kind, list){
   const name = kind==='wb'?'WorkBuddy':'TRAE';
@@ -2661,6 +2677,7 @@ function signinRows(kind, list){
     // 线上签到状态：直接展示，不再逐行点按钮
     let status;
     if(!a.logged) status = '<span class="badge badge-gray"><span class="dot"></span>待登录</span>';
+    else if(a.statusErr) status = `<span class="badge badge-red" title="${esc(a.statusErr)}"><span class="dot"></span>查询失败</span>`;
     else if(a.checkedIn === true) status = '<span class="badge badge-green"><span class="dot"></span>线上已签</span>';
     else if(a.checkedIn === false) status = '<span class="badge badge-orange"><span class="dot"></span>线上未签</span>';
     else status = '<span class="badge badge-gray"><span class="dot"></span>未查询</span>';
