@@ -561,16 +561,25 @@ func signECDSAP256PEM(pemStr string, data []byte) (string, error) {
 	return base64.StdEncoding.EncodeToString(der), nil
 }
 
+// signinHasDeviceKeys 判断 TRAE 账号是否具备自动续签所需的设备密钥。
+func signinHasDeviceKeys(st map[string]interface{}) bool {
+	keys, _ := st["deviceKeys"].(map[string]interface{})
+	if keys == nil {
+		return false
+	}
+	return str(keys["privateKeyPem"]) != "" && str(keys["publicKeyPem"]) != ""
+}
+
 // traeDeviceProof 生成新版续期所需设备证明（canonical: METHOD\nPATH\nCLIENTID\nRT\nTS\nNONCE）。
 func traeDeviceProof(st map[string]interface{}, path, clientID, pcode string, rt string) (map[string]interface{}, map[string]interface{}, error) {
 	keys, _ := st["deviceKeys"].(map[string]interface{})
 	if keys == nil {
-		return nil, nil, fmt.Errorf("缺少设备密钥（请从 Windows 版导出密钥包导入）")
+		return nil, nil, fmt.Errorf("该账号未保存设备密钥，无法自动续签；请在 Windows 版用客户端登录后重新导出密钥包并导入")
 	}
 	privPEM := str(keys["privateKeyPem"])
 	pubPEM := str(keys["publicKeyPem"])
 	if privPEM == "" || pubPEM == "" {
-		return nil, nil, fmt.Errorf("设备密钥不完整（缺少私钥/公钥）")
+		return nil, nil, fmt.Errorf("设备密钥不完整（缺私钥或公钥），请重新从 Windows 版导出密钥包导入")
 	}
 	ts := time.Now().Unix()
 	nonceBytes := make([]byte, 16)
@@ -732,6 +741,10 @@ func (r *signinRuntime) handleList(w http.ResponseWriter, req *http.Request) {
 			row := map[string]interface{}{
 				"id": it.ID, "label": it.Label, "autoLabel": it.AutoLabel,
 				"logged": logged, "nickname": nick,
+			}
+			// TRAE：是否具备自动续签所需的设备密钥（只回布尔，不泄露密钥内容）
+			if kind == "trae" {
+				row["hasDeviceKeys"] = signinHasDeviceKeys(st)
 			}
 			if ls, ok := last[kind+"\x00"+it.Label]; ok {
 				row["checkedIn"] = ls.checked

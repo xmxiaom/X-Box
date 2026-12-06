@@ -2297,7 +2297,7 @@ async function checkUpdate(){
   const btn = document.getElementById('btn-upd-check');
   document.getElementById('upd-latest').textContent = '…';
   document.getElementById('upd-status').innerHTML = '<span class="badge badge-blue">检查中</span>';
-  document.getElementById('upd-body').innerHTML = '<div class="empty"><span class="spin spin-dark"></span> 正在连接 GitHub 查询最新版本…</div>';
+  document.getElementById('upd-body').innerHTML = '<div class="empty"><span class="spin spin-dark"></span> 正在连接 Gitee 查询最新版本…</div>';
   try{
     const j = await api('/api/update/check');
     renderUpdate(j.update||{});
@@ -2351,7 +2351,7 @@ async function downloadUpdate(url, name){
       </label>
       <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin-top:10px">
         <input type="radio" name="upd-dest" value="pc" style="margin-top:6px">
-        <span><b>下载到电脑</b><br><span style="color:var(--text3);font-size:12px">先由 NAS 从 GitHub 下载，再经本服务转存到你的设备（保存位置由浏览器/系统决定）</span></span>
+        <span><b>下载到电脑</b><br><span style="color:var(--text3);font-size:12px">先由 NAS 从更新源下载，再经本服务转存到你的设备（保存位置由浏览器/系统决定）</span></span>
       </label>
     </div>`, async ()=>{
     const dest = (document.querySelector('input[name="upd-dest"]:checked')||{}).value || 'default';
@@ -2485,7 +2485,7 @@ function retryDownloadUpdate(){
 }
 function showDownloadError(url, name, msg){
   // 失败原因持久显示（不再只靠一闪而过的 toast），带重试按钮（沿用原设置直接续传）
-  document.getElementById('upd-body').insertAdjacentHTML('beforeend', `<div class="warn-box" id="upd-err" style="margin-top:10px;background:var(--danger-light);border-color:#FDCDC5;color:#7A1F0A">❌ 下载失败：${esc(msg)}<br><span style="font-size:12px">服务端已自动轮换多个源续传（GitHub 直链/S3/加速镜像）。点「重试」按原设置接着下（进度保留、无需重选目录）；也可改用「下载到电脑」（经 NAS 中转）。</span><br><button class="btn btn-outline btn-sm" style="margin-top:6px" onclick="retryDownloadUpdate()">重试（原设置续传）</button></div>`);
+  document.getElementById('upd-body').insertAdjacentHTML('beforeend', `<div class="warn-box" id="upd-err" style="margin-top:10px;background:var(--danger-light);border-color:#FDCDC5;color:#7A1F0A">❌ 下载失败：${esc(msg)}<br><span style="font-size:12px">服务端已自动轮换多个下载源续传。点「重试」按原设置接着下（进度保留、无需重选目录）；也可改用「下载到电脑」（经 NAS 中转）。</span><br><button class="btn btn-outline btn-sm" style="margin-top:6px" onclick="retryDownloadUpdate()">重试（原设置续传）</button></div>`);
 }
 
 /* ---------- 进程服务（风格对齐飞牛资源监控） ---------- */
@@ -2653,7 +2653,11 @@ function signinRows(kind, list){
   const name = kind==='wb'?'WorkBuddy':'TRAE';
   if(!list || !list.length) return `<tr><td colspan="6" style="color:var(--text3);text-align:center">暂无${name}账号，点上方添加或导入 JSON 密钥包</td></tr>`;
   return list.map(a=>{
-    const logged = a.logged ? '<span class="badge badge-green"><span class="dot"></span>已配置</span>' : '<span class="badge badge-orange"><span class="dot"></span>待登录</span>';
+    let logged = a.logged ? '<span class="badge badge-green"><span class="dot"></span>已配置</span>' : '<span class="badge badge-orange"><span class="dot"></span>待登录</span>';
+    // TRAE：缺设备密钥时无法自动续签，明确提示（避免过期后只报「续签失败」）
+    if(kind==='trae' && a.logged && a.hasDeviceKeys === false){
+      logged += '<br><span class="badge badge-orange" style="margin-top:4px" title="缺少设备密钥，令牌过期后无法自动续签；请从 Windows 版重新导出密钥包导入"><span class="dot"></span>续签凭据缺失</span>';
+    }
     // 线上签到状态：直接展示，不再逐行点按钮
     let status;
     if(!a.logged) status = '<span class="badge badge-gray"><span class="dot"></span>待登录</span>';
