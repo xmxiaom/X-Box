@@ -11,12 +11,18 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -516,11 +522,126 @@ func round2(v float64) float64 {
 }
 
 // traeRefresh 用 refreshToken 换新 token（旧端点；轮换链，成功后必须落盘新值）。
+// signECDSAP256PEM 用 PEM 私钥（PKCS#8 或 SEC1）对 data 做 SHA-256 + ECDSA P-256 签名，
+// 返回 base64(DER)，低 s 归一化（与 TRAE 桌面客户端一致）。
+func signECDSAP256PEM(pemStr string, data []byte) (string, error) {
+	block, _ := pem.Decode([]byte(pemStr))
+	if block == nil {
+		return "", fmt.Errorf("私钥 PEM 解析失败")
+	}
+	var priv *ecdsa.PrivateKey
+	if k, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		if e, ok := k.(*ecdsa.PrivateKey); ok {
+			priv = e
+		}
+	}
+	if priv == nil {
+		if k, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
+			priv = k
+		}
+	}
+	if priv == nil {
+		return "", fmt.Errorf("不支持的私钥格式")
+	}
+	h := sha256.Sum256(data)
+	r, s, err := ecdsa.Sign(rand.Reader, priv, h[:])
+	if err != nil {
+		return "", err
+	}
+	// 低 s 归一化（secp256r1 阶 n）
+	n := priv.Curve.Params().N
+	half := new(big.Int).Rsh(n, 1)
+	if s.Cmp(half) > 0 {
+		s = new(big.Int).Sub(n, s)
+	}
+	der, err := asn1.Marshal(struct{ R, S *big.Int }{r, s})
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(der), nil
+}
+
+// traeDeviceProof 生成新版续期所需设备证明（canonical: METHOD\nPATH\nCLIENTID\nRT\nTS\nNONCE）。
+func traeDeviceProof(st map[string]interface{}, path, clientID, pcode string, rt string) (map[string]interface{}, map[string]interface{}, error) {
+	keys, _ := st["deviceKeys"].(map[string]interface{})
+	if keys == nil {
+		return nil, nil, fmt.Errorf("缺少设备密钥（请从 Windows 版导出密钥包导入）")
+	}
+	privPEM := str(keys["privateKeyPem"])
+	pubPEM := str(keys["publicKeyPem"])
+	if privPEM == "" || pubPEM == "" {
+		return nil, nil, fmt.Errorf("设备密钥不完整（缺少私钥/公钥）")
+	}
+	ts := time.Now().Unix()
+	nonceBytes := make([]byte, 16)
+	_, _ = rand.Read(nonceBytes)
+	nonce := hex.EncodeToString(nonceBytes)
+	canonical := strings.Join([]string{"POST", path, clientID, rt, strconv.FormatInt(ts, 10), nonce}, "\n")
+	sig, err := signECDSAP256PEM(privPEM, []byte(canonical))
+	if err != nil {
+		return nil, nil, err
+	}
+	proof := map[string]interface{}{"Timestamp": ts, "Nonce": nonce, "Signature": sig}
+	info := map[string]interface{}{
+		"DeviceID":        str(keys["deviceId"]),
+		"MachineID":       str(keys["machineId"]),
+		"PlatformCode":    pcode,
+		"DeviceType":      "PC",
+		"DeviceName":      "PC",
+		"ClientVersion":   "1.107.1",
+		"DevicePublicKey": pubPEM,
+		"DeviceBrand":     "",
+		"DeviceCPU":       "",
+		"OSInfo":          "Linux",
+		"OSVersion":       "fnOS",
+	}
+	return proof, info, nil
+}
+
+// traeRefresh 续期：优先新版端点（ECDSA 设备证明），失败退回旧端点。
 func traeRefresh(st map[string]interface{}) (string, signinResult) {
 	rt := signinStateStr(st, "refreshToken", "refresh_token")
 	if rt == "" {
 		return "", signinResult{Message: "未配置 refreshToken"}
 	}
+	path := "/trae/api/v3/oauth/ExchangeToken"
+	// 新版：ClientID/PlatformCode 组合（10101/20403 表示需换组合重试）
+	combos := []struct{ cid, pcode string }{
+		{"ono9krqynydwx5", "IDE_PC"},
+		{"en1oxy7wnw8j9n", "IDE_PC"},
+		{"en1oxy7wnw8j9n", "SOLO_PC"},
+	}
+	var lastMsg string
+	for _, c := range combos {
+		proof, info, err := traeDeviceProof(st, path, c.cid, c.pcode, rt)
+		if err != nil {
+			lastMsg = err.Error()
+			break // 设备密钥问题换组合也没用，直接退旧端点
+		}
+		body, _ := json.Marshal(map[string]interface{}{
+			"ClientID": c.cid, "ClientSecret": "", "RefreshToken": rt,
+			"DeviceInfo": info, "DeviceProof": proof, "IDEVersion": "1.107.1",
+		})
+		status, d := signinPost(traeAPIHost+path, map[string]string{
+			"Content-Type": "application/json", "x-cloudide-token": "",
+		}, string(body))
+		if status >= 0 && status < 400 {
+			if result, ok := d["Result"].(map[string]interface{}); ok {
+				if tok, _ := result["Token"].(string); tok != "" {
+					if nrt, _ := result["RefreshToken"].(string); nrt != "" {
+						st["refreshToken"] = nrt
+					}
+					return tok, signinResult{OK: true, Message: "已续期"}
+				}
+			}
+		}
+		lastMsg = fmt.Sprintf("HTTP %d code %d %s", status, signinCode(d), signinMsg(d))
+		raw, _ := json.Marshal(d)
+		if !strings.Contains(string(raw), "10101") && !strings.Contains(string(raw), "20403") {
+			break // 非「需换组合」类错误，不必重试
+		}
+	}
+	// 旧端点兜底
 	body, _ := json.Marshal(map[string]string{
 		"ClientID": "en1oxy7wnw8j9n", "RefreshToken": rt, "ClientSecret": "-", "UserID": "",
 	})
@@ -528,18 +649,18 @@ func traeRefresh(st map[string]interface{}) (string, signinResult) {
 		"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "Trae/1.107.1",
 	}, string(body))
 	if status < 0 || status >= 400 {
-		return "", signinResult{Message: fmt.Sprintf("TRAE 续期失败（HTTP %d）%s", status, signinMsg(d))}
+		return "", signinResult{Message: fmt.Sprintf("TRAE 续期失败：%s；旧端点 HTTP %d %s", lastMsg, status, signinMsg(d))}
 	}
 	result, _ := d["Result"].(map[string]interface{})
 	tok, _ := result["Token"].(string)
 	nrt, _ := result["RefreshToken"].(string)
 	if tok == "" {
-		return "", signinResult{Message: "TRAE 续期响应缺少 Token"}
+		return "", signinResult{Message: "TRAE 续期响应缺少 Token：" + lastMsg}
 	}
 	if nrt != "" {
 		st["refreshToken"] = nrt
 	}
-	return tok, signinResult{OK: true, Message: "已续期"}
+	return tok, signinResult{OK: true, Message: "已续期(旧端点)"}
 }
 
 func traeCheckin(st map[string]interface{}) (signinResult, signinSummary) {
@@ -726,20 +847,14 @@ func (r *signinRuntime) handleAccountSave(w http.ResponseWriter, req *http.Reque
 		acc.Label = label
 		acc.AutoLabel = false // 手动命名后不被登录昵称覆盖
 		if st, ok := d["state"].(map[string]interface{}); ok {
-			for key, val := range st {
-				if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
-					acc.State[key] = strings.TrimSpace(s)
-				}
+			for key, val := range extractState(st) {
+				acc.State[key] = val
 			}
 		}
 	} else {
 		st := map[string]interface{}{}
 		if m, ok := d["state"].(map[string]interface{}); ok {
-			for key, val := range m {
-				if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
-					st[key] = strings.TrimSpace(s)
-				}
-			}
+			st = extractState(m)
 		}
 		k.Items = append(k.Items, signinAccount{ID: signinNewID(), Label: label, AutoLabel: true, State: st})
 		if k.Active == "" {
@@ -971,13 +1086,11 @@ func (r *signinRuntime) mergePayload(payload map[string]interface{}) int {
 				if !ok {
 					continue
 				}
-				st := map[string]interface{}{}
+				var st map[string]interface{}
 				if m, ok := item["state"].(map[string]interface{}); ok {
-					for k, v := range m {
-						if s, ok := v.(string); ok && s != "" {
-							st[k] = s
-						}
-					}
+					st = extractState(m)
+				} else {
+					st = map[string]interface{}{}
 				}
 				if signinStateStr(st, "token", "access_token", "refresh_token", "refreshToken") == "" {
 					continue
@@ -993,23 +1106,45 @@ func (r *signinRuntime) mergePayload(payload map[string]interface{}) int {
 			}
 		}
 	}
-	// 顶层 trae/wb（v2 单账号兼容）：仅当该平台在 accounts 里没有任何账号时兜底，
-	// 否则会与 accounts 里的同一账号重复（表现为「1 个账号显示 2 行」）。
+	// 顶层 trae/wb：仅当该平台在 accounts 里没有任何账号时兜底，避免与 accounts 重复。
+	// 兼容两种形态：
+	//   ① v2 单账号 state（密钥包 payload：{token,...}）
+	//   ② accounts.json 账号库（{active, items:[{label,state}]}）——直接导入账号库时
 	for _, kind := range []string{"trae", "wb"} {
 		if accCount[kind] > 0 {
 			continue
 		}
-		if obj, ok := payload[kind].(map[string]interface{}); ok {
-			st := map[string]interface{}{}
-			for k, v := range obj {
-				if s, ok := v.(string); ok && s != "" {
-					st[k] = s
+		obj, ok := payload[kind].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if items, isLib := obj["items"].([]interface{}); isLib {
+			// accounts.json 形态：逐个 item 导入
+			for _, rawItem := range items {
+				item, ok := rawItem.(map[string]interface{})
+				if !ok {
+					continue
 				}
-			}
-			if signinStateStr(st, "token", "access_token", "refresh_token", "refreshToken") != "" {
-				if r.mergeState(kind, "账号 1", st) {
+				m, _ := item["state"].(map[string]interface{})
+				st := extractState(m)
+				if signinStateStr(st, "token", "access_token", "refresh_token", "refreshToken") == "" {
+					continue
+				}
+				label := str(item["label"])
+				if label == "" {
+					label = "账号"
+				}
+				if r.mergeState(kind, label, st) {
 					added++
 				}
+			}
+			continue
+		}
+		// v2 单账号 state 形态
+		st := extractState(obj)
+		if signinStateStr(st, "token", "access_token", "refresh_token", "refreshToken") != "" {
+			if r.mergeState(kind, "账号 1", st) {
+				added++
 			}
 		}
 	}
@@ -1021,6 +1156,26 @@ func (r *signinRuntime) mergePayload(payload map[string]interface{}) int {
 	}
 	r.saveAccounts()
 	return added
+}
+
+// extractState 从 exe 的 state 对象提取可保存字段：
+// 保留非空字符串，并保留 deviceKeys（TRAE 设备私钥/公钥/设备号，续期必需）。
+// 其余字段（时间戳等）丢弃即可，不影响签到与续期。
+func extractState(obj map[string]interface{}) map[string]interface{} {
+	st := map[string]interface{}{}
+	for k, v := range obj {
+		switch vv := v.(type) {
+		case string:
+			if strings.TrimSpace(vv) != "" {
+				st[k] = vv
+			}
+		case map[string]interface{}:
+			if k == "deviceKeys" {
+				st[k] = vv
+			}
+		}
+	}
+	return st
 }
 
 // mergeState 按 label 合并（同名覆盖登录态，不同名新增账号）
