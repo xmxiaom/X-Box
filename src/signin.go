@@ -279,7 +279,7 @@ func wbRefresh(st map[string]interface{}) (string, signinResult) {
 	lower := strings.ToLower(msg)
 	revoked := code == 12153 || strings.Contains(lower, "revoked") || strings.Contains(lower, "invalid_grant")
 	if revoked {
-		return "", signinResult{Code: code, Message: "登录凭据已失效（服务端已撤销），请在 Windows 版重新登录该账号并导出密钥包导入"}
+		return "", signinResult{Code: code, Message: "登录凭据已被服务端撤销：仅用凭据提取器重新导出无效（它只读缓存、不会换新令牌），必须在 Windows 版双签到助手里重新登录该账号，再导出密钥包导入"}
 	}
 	if status != 200 && status != 400 {
 		return "", signinResult{Code: code, Message: fmt.Sprintf("长效令牌续期失败（HTTP %d）%s", status, msg)}
