@@ -1177,10 +1177,19 @@ func (r *signinRuntime) handleImport(w http.ResponseWriter, req *http.Request) {
 	ok(w, map[string]interface{}{"ok": true, "added": added, "message": fmt.Sprintf("已导入 %d 个账号", added)})
 }
 
-// mergePayload 兼容 exe 的 payload：accounts.{trae,wb}[] / trae{} / wb{} / config{}
+// mergePayload 兼容多种输入：
+//   - exe 密钥包 payload：accounts.{trae,wb}[] / trae{} / wb{} / config{}
+//   - accounts.json：trae/wb 为 {active,items}
+//   - 凭据提取器单平台导出：顶层 workbuddy / trae（字段 refreshToken、token 等）
 func (r *signinRuntime) mergePayload(payload map[string]interface{}) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// 「凭据提取器」导出的 WorkBuddy JSON 顶层键是 workbuddy（不是 wb），归一到 wb
+	if _, hasWB := payload["wb"]; !hasWB {
+		if wd, ok := payload["workbuddy"]; ok && wd != nil {
+			payload["wb"] = wd
+		}
+	}
 	added := 0
 	// 先处理多账号 accounts（v3，完整）。exe 的密钥包会同时带顶层 trae/wb（当前账号）
 	// 和 accounts（全部账号），两者是同一账号 → 必须先处理 accounts，顶层只做兜底。
