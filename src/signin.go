@@ -272,11 +272,20 @@ func wbRefresh(st map[string]interface{}) (string, signinResult) {
 		"X-Auth-Refresh-Source": "plugin",
 		"X-Domain":              "copilot.tencent.com",
 	}, "{}")
-	if status != 200 && status != 400 {
-		return "", signinResult{Message: fmt.Sprintf("长效令牌续期失败（HTTP %d）%s", status, signinMsg(d))}
+	// 业务错误码优先于 HTTP 状态：服务端撤销令牌时返回 HTTP 401 + body code 12153，
+	// 必须先看 code，否则会把「凭据被撤销」误报成笼统的 HTTP 401。
+	code := signinCode(d)
+	msg := signinMsg(d)
+	lower := strings.ToLower(msg)
+	revoked := code == 12153 || strings.Contains(lower, "revoked") || strings.Contains(lower, "invalid_grant")
+	if revoked {
+		return "", signinResult{Code: code, Message: "登录凭据已失效（服务端已撤销），请在 Windows 版重新登录该账号并导出密钥包导入"}
 	}
-	if signinCode(d) != 0 {
-		return "", signinResult{Message: "长效令牌续期失败：" + signinMsg(d)}
+	if status != 200 && status != 400 {
+		return "", signinResult{Code: code, Message: fmt.Sprintf("长效令牌续期失败（HTTP %d）%s", status, msg)}
+	}
+	if code != 0 {
+		return "", signinResult{Code: code, Message: "长效令牌续期失败：" + msg}
 	}
 	nd, _ := d["data"].(map[string]interface{})
 	at, _ := nd["accessToken"].(string)
@@ -445,12 +454,15 @@ func wbCheckin(st map[string]interface{}) (signinResult, signinSummary) {
 	if next, lr := wbRefresh(st); lr.OK {
 		res, _ := doCheckin(next)
 		return res, wbStatusRaw(st, next)
-	} else if wbToken(st) == "" {
-		return lr, signinSummary{}
+	} else {
+		// 续期失败必须把真实原因透传给用户（例如长效令牌被服务端撤销），
+		// 不能再用失效 token 重复签到——那样只会显示笼统的「签到失败」，掩盖根因。
+		sm := wbStatusRaw(st, wbToken(st))
+		if sm.Err == "" {
+			sm.Err = lr.Message
+		}
+		return lr, sm
 	}
-	// 有 token 但续期也失败：返回最后一次签到结果（由调用方展示）
-	res, _ := doCheckin(wbToken(st))
-	return res, signinSummary{}
 }
 
 // ---- TRAE ----
