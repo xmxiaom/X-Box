@@ -66,6 +66,7 @@ type dlPersistRec struct {
 
 	// 音乐直链
 	Source string `json:"source,omitempty"`
+	URL    string `json:"url,omitempty"` // source=url 直链
 	SongID int64  `json:"songID,omitempty"`
 	Rid    string `json:"rid,omitempty"`
 	Song   string `json:"song,omitempty"`
@@ -271,7 +272,7 @@ func dlPersistSnapshot() []dlPersistRec {
 		out = append(out, dlPersistRec{
 			Kind: "music", ID: t.ID, Title: strings.TrimSpace(t.Artist + " - " + t.Song),
 			Dir: t.Dir, Status: t.Status, Err: t.Err, CreatedAt: t.At,
-			Source: t.Source, SongID: t.songID, Rid: t.kwItem.Rid,
+			Source: t.Source, URL: t.URL, SongID: t.songID, Rid: t.kwItem.Rid,
 			Song: t.Song, Artist: t.Artist, Path: t.Path,
 			Bytes: t.Bytes, Totals: t.Totals, Paused: t.Status == "paused",
 		})
@@ -491,7 +492,7 @@ func dlRestoreMusic(r dlPersistRec) (retry bool) {
 		at = time.Now()
 	}
 	st := &DlMusicTask{
-		ID: id, Song: r.Song, Artist: r.Artist, Source: src, Path: path,
+		ID: id, Song: r.Song, Artist: r.Artist, Source: src, URL: r.URL, Path: path,
 		Status: r.Status, Bytes: r.Bytes, Totals: r.Totals, Err: r.Err,
 		Dir: r.Dir, At: at, songID: r.SongID,
 		kwItem: DlKwItem{Rid: r.Rid, Name: r.Song, Artist: r.Artist},

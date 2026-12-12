@@ -831,6 +831,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
       <h3 id="dl-modal-title">下载列表</h3>
       <span id="dl-modal-sum" class="dlm-sum"></span>
       <span class="dlm-spacer"></span>
+      <button class="btn btn-primary btn-sm" onclick="dlAddLink()">+ 添加下载</button>
       <button class="btn btn-outline btn-sm" onclick="dlPauseAll()">全部暂停</button>
       <button class="btn btn-outline btn-sm" onclick="dlResumeAll()">全部继续</button>
       <button class="btn btn-outline btn-sm" onclick="dlCancelAll()">全部停止</button>
@@ -3922,6 +3923,8 @@ function dlTaskRow(t, showType){
       typeTag = t.sub === 'kuwo' ? '<span class="badge badge-blue" style="font-size:10px">酷我</span>' : '<span class="badge badge-blue" style="font-size:10px">音乐</span>';
     } else if(t.type === 'm3u8'){
       typeTag = '<span class="badge" style="font-size:10px;background:var(--warn-light);color:#8a5d00">短剧</span>';
+    } else if(t.sub === 'url'){
+      typeTag = '<span class="badge badge-green" style="font-size:10px">直链</span>';
     } else {
       typeTag = t.sub === 'bt' ? '<span class="badge badge-blue" style="font-size:10px">视频</span>' : '';
     }
@@ -3975,6 +3978,35 @@ function dlListModalOpen(kind){
   document.getElementById('dl-modal-list').innerHTML = '<div class="dlm-empty">加载中…</div>';
   document.getElementById('dl-modal').classList.add('show');
   dlListRefresh();
+}
+
+// dlAddLink 添加下载链接（磁力 / http/https 直链，自动识别）
+function dlAddLink(){
+  const body =
+    '<div style="font-size:13px;color:var(--muted);margin-bottom:8px">' +
+      '支持磁力链接（magnet:?xt=...）与 http/https 直链，可多行粘贴批量添加。' +
+    '</div>' +
+    '<textarea id="dl-add-links" rows="4" style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px" ' +
+      'placeholder="每行一个链接：&#10;magnet:?xt=urn:btih:...&#10;https://example.com/file.zip"></textarea>' +
+    '<div style="font-size:12px;color:var(--muted);margin-top:8px">直链会保存到「设置」里的视频下载目录；磁力链接与搜索结果里的任务共用同一列表。</div>';
+  confirmDialog('添加下载链接', body, async () => {
+    const raw = (document.getElementById('dl-add-links') || {}).value || '';
+    const links = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    if(!links.length){ toast('请输入下载链接','err'); return; }
+    let okN = 0, dupN = 0, failN = 0, lastErr = '';
+    for(const link of links){
+      try{
+        const j = await apiRetry('/api/dl/start', {method:'POST', body: JSON.stringify({link}), timeoutMs: 30000});
+        if(j && j.dup) dupN++; else okN++;
+      }catch(e){ failN++; lastErr = e.message || ''; }
+    }
+    const parts = [];
+    if(okN) parts.push('已添加 ' + okN + ' 个');
+    if(dupN) parts.push('已存在 ' + dupN + ' 个');
+    if(failN) parts.push('失败 ' + failN + ' 个' + (lastErr ? '（' + lastErr + '）' : ''));
+    toast(parts.join('，') || '没有可添加的链接', failN ? 'err' : 'ok');
+    dlListRefresh();
+  }, '开始下载');
 }
 
 // dlListClose 关闭弹窗并停轮询

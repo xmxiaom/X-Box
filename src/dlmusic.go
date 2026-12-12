@@ -290,7 +290,8 @@ type DlMusicTask struct {
 	ID     string    `json:"id"`
 	Song   string    `json:"song"`
 	Artist string    `json:"artist"`
-	Source string    `json:"source,omitempty"` // netease / kuwo（空默认 netease）
+	Source string    `json:"source,omitempty"` // netease / kuwo / url（空默认 netease）
+	URL    string    `json:"url,omitempty"`    // source=url 时的下载直链
 	Path   string    `json:"path,omitempty"`
 	Status string    `json:"status"` // running / paused / ok / error / cancel
 	Bytes  int64     `json:"bytes"`
@@ -488,9 +489,12 @@ func dlMusLaunch(st *DlMusicTask) {
 		case <-ctx.Done():
 			return
 		}
-		if st.Source == "kuwo" {
+		switch st.Source {
+		case "url":
+			dlURLDoDownload(ctx, st, gen)
+		case "kuwo":
 			dlMusDoDownloadKuwo(ctx, st, st.kwItem, gen)
-		} else {
+		default:
 			dlMusDoDownload(ctx, st, st.songID, gen)
 		}
 	}()

@@ -210,25 +210,37 @@ func (s *Server) handleDlStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Magnet string `json:"magnet"`
+		Link   string `json:"link"`   // 新增：磁力或 http/https 直链（自动识别）
+		Magnet string `json:"magnet"` // 兼容旧前端：磁力链接
 		Title  string `json:"title"`
 		Kind   string `json:"kind"`
 	}
-	if json.Unmarshal(body, &in) != nil || strings.TrimSpace(in.Magnet) == "" {
-		fail(w, 400, "缺少磁力链接")
+	if json.Unmarshal(body, &in) != nil {
+		fail(w, 400, "请求格式错误")
 		return
 	}
-	if !strings.HasPrefix(in.Magnet, "magnet:?xt=urn:btih:") {
-		fail(w, 400, "不是有效的磁力链接")
+	// 新的 link 字段优先；旧前端只传 magnet 时自动兜底
+	input := strings.TrimSpace(in.Link)
+	if input == "" {
+		input = strings.TrimSpace(in.Magnet)
+	}
+	if input == "" {
+		fail(w, 400, "请输入下载链接（磁力或 http/https 直链）")
 		return
 	}
-	if len(in.Magnet) > 4<<20 {
-		fail(w, 400, "磁力链接过长")
+	kindOfLink := dlURLKind(input)
+	if kindOfLink == "" {
+		fail(w, 400, "链接格式不正确：仅支持 magnet 磁力链接或 http/https 直链")
+		return
+	}
+	if len(input) > 4<<20 {
+		fail(w, 400, "链接过长")
 		return
 	}
 	cfg := loadDlConfig()
 	kind := in.Kind
-	if kind != "music" {
+	// 直链统一归到「下载列表/视频目录」，不受前端 kind=music 干扰
+	if kindOfLink == "url" || kind != "music" {
 		kind = "video"
 	}
 	dir := strings.TrimSpace(cfg.VideoDir)
@@ -252,20 +264,41 @@ func (s *Server) handleDlStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	t, dup, err := dlStartBTDedup(in.Magnet, dir, in.Title)
-	if err != nil {
-		fail(w, 500, err.Error())
-		return
-	}
-	msg := "已加入下载列表"
-	if dup {
-		msg = "该资源已在下载列表中，无需重复添加"
-	}
-	if defMsg != "" && !dup {
-		msg += defMsg
+	var taskID, msg, realDir string
+	var dup bool
+	if kindOfLink == "url" {
+		// 直链：固定落到视频下载目录（用户从「下载列表」添加）
+		if dir == "" {
+			fail(w, 400, "请先在「设置」里选择视频下载目录")
+			return
+		}
+		st, d, err := dlURLStart(cfg, input, in.Title)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		taskID, dup, realDir = st.ID, d, st.Dir
+		msg = "已加入下载列表（直链）"
+		if dup {
+			msg = "该链接已在下载列表中，无需重复添加"
+		}
+	} else {
+		t, d, err := dlStartBTDedup(input, dir, in.Title)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		taskID, dup, realDir = t.ID, d, dir
+		msg = "已加入下载列表"
+		if dup {
+			msg = "该资源已在下载列表中，无需重复添加"
+		}
+		if defMsg != "" && !dup {
+			msg += defMsg
+		}
 	}
 	dlPersistTouch() // 立刻落盘：任务刚建就被杀（升级重启）也不丢
-	ok(w, map[string]any{"taskId": t.ID, "msg": msg, "dir": dir, "dup": dup})
+	ok(w, map[string]any{"taskId": taskID, "msg": msg, "dir": realDir, "dup": dup, "kind": kindOfLink})
 }
 
 // handleDlM3u8Start POST /api/dl/m3u8/start {title, eps:[{name,url}]}

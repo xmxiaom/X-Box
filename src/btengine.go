@@ -1991,16 +1991,23 @@ func dlUnifiedTasks() []DlTaskView {
 	out := btViews()
 	for _, t := range dlMusTaskList() {
 		sub := "netease"
-		if t.Source == "kuwo" {
+		typ := "music"
+		title := strings.TrimSpace(t.Artist + " - " + t.Song)
+		switch t.Source {
+		case "kuwo":
 			sub = "kuwo"
+		case "url":
+			sub = "url"
+			typ = "video" // 直链下载归到视频/下载列表（用户从下载列表添加）
+			title = t.Song
 		}
 		status := t.Status
 		if status == "ok" {
 			status = "done"
 		}
 		tv := DlTaskView{
-			ID: t.ID, Type: "music", Sub: sub,
-			Title:  strings.TrimSpace(t.Artist + " - " + t.Song),
+			ID: t.ID, Type: typ, Sub: sub,
+			Title:  title,
 			Status: status,
 			Done:   t.Bytes, Total: t.Totals,
 			Path: t.Path, Dir: t.Dir, Err: t.Err, CreatedAt: t.At,
