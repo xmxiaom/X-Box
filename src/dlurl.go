@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -39,11 +40,14 @@ const (
 // 这里只限制连接与 TLS 握手，传输阶段靠任务 ctx（暂停/取消）控制，慢速大文件也不会误杀。
 var dlURLHTTP = &http.Client{
 	Transport: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		TLSHandshakeTimeout:   20 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second, // 首字节等待上限，防服务端挂死
+		Proxy: http.ProxyFromEnvironment,
+		// 海外 CDN（微软/微软下载中心等）握手与首字节都偏慢，超时给宽；
+		// 整体不设 Timeout，靠任务 ctx 控制暂停/取消。
+		TLSHandshakeTimeout:   45 * time.Second,
+		ResponseHeaderTimeout: 90 * time.Second, // 首字节等待上限，防服务端挂死
 		IdleConnTimeout:       90 * time.Second,
-		MaxIdleConnsPerHost:   2,
+		MaxIdleConnsPerHost:   32,
+		ForceAttemptHTTP2:     false, // 部分 CDN 的 h2 + Range 支持不佳，固定 HTTP/1.1 更稳
 	},
 }
 
@@ -215,13 +219,28 @@ func dlURLDoDownload(ctx context.Context, st *DlMusicTask, gen int) {
 	if off > 0 {
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(off, 10)+"-")
 	}
-	resp, err := dlURLClient().Do(req)
-	if err != nil {
+	// 首发请求同样重试：海外 CDN 首次握手超时很常见，单次失败不代表链接失效
+	var resp *http.Response
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				dlMusInterrupted(st, finalize)
+				return
+			case <-time.After(time.Duration(1<<uint(attempt-1)) * time.Second):
+			}
+		}
+		resp, err = dlURLClient().Do(req)
+		if err == nil {
+			break
+		}
 		if ctx.Err() != nil {
 			dlMusInterrupted(st, finalize)
-		} else {
-			finalize("error", "下载失败："+err.Error())
+			return
 		}
+	}
+	if err != nil {
+		finalize("error", "下载失败（已重试 4 次）："+err.Error())
 		return
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
@@ -355,44 +374,86 @@ func dlURLMultiDownload(ctx context.Context, st *DlMusicTask, finalize func(stri
 	var mu sync.Mutex
 	var failed error
 	stop := make(chan struct{})
-	var once sync.Once
-	doStop := func(e error) {
-		once.Do(func() { failed = e; close(stop) })
-	}
+	// 失败分片重排队：单片失败不直接判死任务，先按「由多到少」的并发重试；
+	// 海外 CDN 并发握手过多时容易集体超时，减并发往往就能恢复。
+	retryQ := make([]int, 0, nChunks)
+	failCount := int32(0)
 
-	for w := 0; w < conns; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range idxCh {
-				select {
-				case <-stop:
-					return
-				case <-ctx.Done():
-					return
-				default:
-				}
-				start := int64(idx) * chunk
-				size := chunkAt(total, chunk, idx)
-				if size <= 0 {
-					continue
-				}
-				if err := dlURLFetchChunk(ctx, st.URL, f, start, size, stop); err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					doStop(err)
-					return
-				}
-				mu.Lock()
-				st.urlHave[idx] = true
-				written += size
-				st.Bytes = written
-				mu.Unlock()
+	for wave, wconn := 0, conns; wave < 3 && wconn >= 1; wave++ {
+		if wave > 0 {
+			// 收集上一轮失败的分片重新入队，并发减半
+			mu.Lock()
+			pend := append(retryQ[:0], retryQ...)
+			retryQ = retryQ[:0]
+			mu.Unlock()
+			if len(pend) == 0 {
+				break
 			}
-		}()
+			idxCh = make(chan int, len(pend))
+			for _, i := range pend {
+				idxCh <- i
+			}
+			close(idxCh)
+			wconn = wconn / 2
+			if wconn < 1 {
+				wconn = 1
+			}
+			// 减并发后稍等，给链路一点喘息
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Duration(wave) * time.Second):
+			}
+		} else {
+			// 首轮用原并发
+			wconn = conns
+		}
+		for w := 0; w < wconn; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range idxCh {
+					select {
+					case <-stop:
+						return
+					case <-ctx.Done():
+						return
+					default:
+					}
+					start := int64(idx) * chunk
+					size := chunkAt(total, chunk, idx)
+					if size <= 0 {
+						continue
+					}
+					if err := dlURLFetchChunk(ctx, st.URL, f, start, size, stop); err != nil {
+						if ctx.Err() != nil {
+							return
+						}
+						// 记录失败分片，留到下一轮（并发更低）重试
+						mu.Lock()
+						retryQ = append(retryQ, idx)
+						mu.Unlock()
+						atomic.AddInt32(&failCount, 1)
+						continue
+					}
+					mu.Lock()
+					st.urlHave[idx] = true
+					written += size
+					st.Bytes = written
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			break
+		}
+		mu.Lock()
+		left := len(retryQ)
+		mu.Unlock()
+		if left == 0 {
+			break
+		}
 	}
-	wg.Wait()
 
 	if st.paused || ctx.Err() != nil {
 		if st.paused {
@@ -406,11 +467,16 @@ func dlURLMultiDownload(ctx context.Context, st *DlMusicTask, finalize func(stri
 		finalize("error", "下载失败："+failed.Error())
 		return true
 	}
+	missing := 0
 	for _, done := range st.urlHave {
 		if !done {
-			finalize("error", "部分分片未完成")
-			return true
+			missing++
 		}
+	}
+	if missing > 0 {
+		// 已重试多轮仍缺片：如实报告，可点「继续」断点续传补齐
+		finalize("error", fmt.Sprintf("有 %d 个分片下载失败（多为网络/限速），可点「继续」断点续传补齐", missing))
+		return true
 	}
 	// Windows 上文件句柄未关闭时 rename 会失败，必须先 Close
 	f.Close()
@@ -437,8 +503,35 @@ func chunkAt(total, chunk int64, idx int) int64 {
 	return chunk
 }
 
-// dlURLFetchChunk 下载单个分片并写入文件指定偏移（支持中途读超时重试一次）。
+// dlURLFetchChunk 下载单个分片并写入文件指定偏移。
+// 带退避重试：海外 CDN 偶发握手超时/连接重置，单片失败不应让整个任务失败。
 func dlURLFetchChunk(ctx context.Context, link string, f *os.File, start, size int64, stop <-chan struct{}) error {
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			// 退避 1s / 2s / 4s，期间响应暂停/取消
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-stop:
+				return fmt.Errorf("已停止")
+			case <-time.After(time.Duration(1<<uint(attempt-1)) * time.Second):
+			}
+		}
+		err := dlURLFetchChunkOnce(ctx, link, f, start, size, stop)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return lastErr
+}
+
+// dlURLFetchChunkOnce 单次尝试：发 Range 请求并把数据写到指定偏移。
+func dlURLFetchChunkOnce(ctx context.Context, link string, f *os.File, start, size int64, stop <-chan struct{}) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", link, nil)
 	if err != nil {
 		return err
