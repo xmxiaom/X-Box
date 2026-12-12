@@ -306,6 +306,12 @@ type DlMusicTask struct {
 	songID int64
 	kwItem DlKwItem
 	gen    int // 轮次代号：暂停/续传多次时丢弃过期轮次的收尾写入
+
+	// 直链多线程分片（source=url，仅内存）
+	urlConns int    // 并发连接数
+	urlChunk int64  // 分片大小
+	urlTotal int64  // 服务端声明的总大小（0=未知，退回单线程）
+	urlHave  []bool // 分片完成位图（续传跳过已完成片）
 }
 
 var dlMusStore struct {

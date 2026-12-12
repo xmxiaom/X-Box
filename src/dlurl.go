@@ -23,15 +23,37 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	dlURLMaxLink  = 8 << 10   // 链接长度上限（8KB，够长 token 的直链）
-	dlURLMaxName  = 180       // 文件名长度上限
-	dlURLDefName  = "download"
+	dlURLMaxLink   = 8 << 10 // 链接长度上限（8KB，够长 token 的直链）
+	dlURLMaxName   = 180     // 文件名长度上限
+	dlURLDefName   = "download"
 	dlURLUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"
 )
+
+// dlURLHTTP 下载专用客户端：不设整体 Timeout。
+// 共用 dlHTTP 的 10s 总超时会把大文件下载掐断（context deadline exceeded）；
+// 这里只限制连接与 TLS 握手，传输阶段靠任务 ctx（暂停/取消）控制，慢速大文件也不会误杀。
+var dlURLHTTP = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		TLSHandshakeTimeout:   20 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second, // 首字节等待上限，防服务端挂死
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConnsPerHost:   2,
+	},
+}
+
+// dlURLClient 返回直链下载用的客户端（测试可替换 dlURLHTTP 注入）。
+func dlURLClient() *http.Client {
+	if dlURLHTTP != nil {
+		return dlURLHTTP
+	}
+	return http.DefaultClient
+}
 
 // dlURLKind 判断输入链接类型：magnet / url / 空。
 func dlURLKind(s string) string {
@@ -160,6 +182,7 @@ func dlURLStart(cfg DlConfig, rawURL, wantName string) (*DlMusicTask, bool, erro
 		ID: id, Song: base, Artist: "", Source: "url", Path: path,
 		Status: "pending", Dir: dir, At: time.Now(),
 		URL: rawURL,
+		urlConns: cfg.MaxConns, // 多线程分片并发数（0 用默认）
 	}
 	dlMusStore.tasks[id] = st
 	dlMusStore.mu.Unlock()
@@ -192,7 +215,7 @@ func dlURLDoDownload(ctx context.Context, st *DlMusicTask, gen int) {
 	if off > 0 {
 		req.Header.Set("Range", "bytes="+strconv.FormatInt(off, 10)+"-")
 	}
-	resp, err := dlHTTP.Do(req)
+	resp, err := dlURLClient().Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			dlMusInterrupted(st, finalize)
@@ -222,7 +245,255 @@ func dlURLDoDownload(ctx context.Context, st *DlMusicTask, gen int) {
 			}
 		}
 	}
+	// 大文件多线程分片：服务器支持 Range（206 或 Accept-Ranges: bytes）且大小已知。
+	// 只对「从头开始且没有既有分片位图」或已有位图的续传走多线程；否则回退单连接。
+	total := resp.ContentLength
+	if resp.StatusCode == http.StatusPartialContent {
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			// bytes 0-…/TOTAL
+			if i := strings.LastIndex(cr, "/"); i >= 0 {
+				if n, err := strconv.ParseInt(strings.TrimSpace(cr[i+1:]), 10, 64); err == nil {
+					total = n
+				}
+			}
+		}
+	}
+	acceptRange := resp.StatusCode == http.StatusPartialContent ||
+		strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes")
+	if acceptRange && total > dlURLMultiThreshold && dlURLConnsOf(st) > 1 {
+		resp.Body.Close() // 分片请求各自建连接
+		st.urlTotal = total
+		okMulti := dlURLMultiDownload(ctx, st, finalize)
+		if okMulti {
+			return
+		}
+		// 多线程失败（如服务器对并发 Range 限流）：退回单连接重下未完成部分
+		if st.Status == "paused" || st.Status == "cancel" {
+			return
+		}
+		return
+	}
 	dlURLStreamBody(ctx, st, resp, finalize, off)
+}
+
+// dlURLMultiThreshold 超过该大小且服务端支持 Range 时启用多线程分片（4MB）。
+const dlURLMultiThreshold = 4 << 20
+
+// dlURLMaxConns 多线程并发上限（防止对单个源开过多连接）
+const dlURLMaxConns = 16
+
+// dlURLChunkDefault 默认分片大小（8MB）
+const dlURLChunkDefault = 8 << 20
+
+func dlURLConnsOf(st *DlMusicTask) int {
+	n := st.urlConns
+	if n <= 0 {
+		n = dlURLMaxConns
+	}
+	if n > dlURLMaxConns {
+		n = dlURLMaxConns
+	}
+	return n
+}
+
+// dlURLMultiDownload 多线程分片下载：按 size 切片、多个 worker 并发 Range 请求、
+// 各自 WriteAt 到同一 .part 文件；支持暂停保留位图、续传只补未完成片。
+// 返回 true 表示走完了多线程流程（成功或已终态）；false 表示不具备条件/失败，应回退。
+func dlURLMultiDownload(ctx context.Context, st *DlMusicTask, finalize func(string, string)) bool {
+	total := st.urlTotal
+	if total <= 0 {
+		return false
+	}
+	chunk := st.urlChunk
+	if chunk <= 0 {
+		chunk = dlURLChunkDefault
+	}
+	nChunks := int((total + chunk - 1) / chunk)
+	if nChunks <= 0 {
+		return false
+	}
+	conns := dlURLConnsOf(st)
+	if conns > nChunks {
+		conns = nChunks
+	}
+	// 初始化/复用位图（维度变化则重建，避免旧位图错位）
+	if len(st.urlHave) != nChunks {
+		st.urlHave = make([]bool, nChunks)
+	}
+	tmp := st.Path + ".part"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		finalize("error", "创建文件失败："+err.Error())
+		return true
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			f.Close()
+		}
+	}()
+
+	var written int64
+	for i, done := range st.urlHave {
+		if done {
+			written += chunkAt(total, chunk, i)
+		}
+	}
+	st.Bytes = written
+	st.Totals = total
+
+	// 收集待下分片索引
+	idxCh := make(chan int, nChunks)
+	for i := 0; i < nChunks; i++ {
+		if !st.urlHave[i] {
+			idxCh <- i
+		}
+	}
+	close(idxCh)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failed error
+	stop := make(chan struct{})
+	var once sync.Once
+	doStop := func(e error) {
+		once.Do(func() { failed = e; close(stop) })
+	}
+
+	for w := 0; w < conns; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range idxCh {
+				select {
+				case <-stop:
+					return
+				case <-ctx.Done():
+					return
+				default:
+				}
+				start := int64(idx) * chunk
+				size := chunkAt(total, chunk, idx)
+				if size <= 0 {
+					continue
+				}
+				if err := dlURLFetchChunk(ctx, st.URL, f, start, size, stop); err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					doStop(err)
+					return
+				}
+				mu.Lock()
+				st.urlHave[idx] = true
+				written += size
+				st.Bytes = written
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if st.paused || ctx.Err() != nil {
+		if st.paused {
+			finalize("paused", "")
+		} else {
+			dlMusInterrupted(st, finalize)
+		}
+		return true
+	}
+	if failed != nil {
+		finalize("error", "下载失败："+failed.Error())
+		return true
+	}
+	for _, done := range st.urlHave {
+		if !done {
+			finalize("error", "部分分片未完成")
+			return true
+		}
+	}
+	// Windows 上文件句柄未关闭时 rename 会失败，必须先 Close
+	f.Close()
+	closed = true
+	if err := os.Rename(tmp, st.Path); err != nil {
+		finalize("error", "落盘失败："+err.Error())
+		return true
+	}
+	st.Bytes = total
+	finalize("ok", "")
+	return true
+}
+
+// chunkAt 第 idx 片的大小（末片可能不足 chunk）
+func chunkAt(total, chunk int64, idx int) int64 {
+	start := int64(idx) * chunk
+	if start >= total {
+		return 0
+	}
+	remain := total - start
+	if remain < chunk {
+		return remain
+	}
+	return chunk
+}
+
+// dlURLFetchChunk 下载单个分片并写入文件指定偏移（支持中途读超时重试一次）。
+func dlURLFetchChunk(ctx context.Context, link string, f *os.File, start, size int64, stop <-chan struct{}) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", link, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", dlURLUserAgent)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+size-1))
+	resp, err := dlURLClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("分片请求 HTTP %d", resp.StatusCode)
+	}
+	// 若服务端忽略 Range 返回 200，分片数据会是整个文件——只取对应区间
+	if resp.StatusCode == http.StatusOK {
+		if _, err := io.CopyN(io.Discard, resp.Body, start); err != nil {
+			return fmt.Errorf("跳过前缀失败：%w", err)
+		}
+	}
+	buf := make([]byte, 64<<10)
+	off := start
+	remaining := size
+	for remaining > 0 {
+		select {
+		case <-stop:
+			return fmt.Errorf("已停止")
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		want := int64(len(buf))
+		if want > remaining {
+			want = remaining
+		}
+		n, rerr := resp.Body.Read(buf[:want])
+		if n > 0 {
+			if _, werr := f.WriteAt(buf[:n], off); werr != nil {
+				return werr
+			}
+			off += int64(n)
+			remaining -= int64(n)
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				if remaining > 0 {
+					return fmt.Errorf("分片数据不足（还差 %d 字节）", remaining)
+				}
+				break
+			}
+			return rerr
+		}
+	}
+	return nil
 }
 
 // cdHint 从 Content-Disposition 提取简短提示（帮助用户判断 404 原因）

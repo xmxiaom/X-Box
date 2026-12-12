@@ -269,13 +269,18 @@ func dlPersistSnapshot() []dlPersistRec {
 	}
 
 	for _, t := range dlMusTaskList() {
-		out = append(out, dlPersistRec{
+		r := dlPersistRec{
 			Kind: "music", ID: t.ID, Title: strings.TrimSpace(t.Artist + " - " + t.Song),
 			Dir: t.Dir, Status: t.Status, Err: t.Err, CreatedAt: t.At,
 			Source: t.Source, URL: t.URL, SongID: t.songID, Rid: t.kwItem.Rid,
 			Song: t.Song, Artist: t.Artist, Path: t.Path,
 			Bytes: t.Bytes, Totals: t.Totals, Paused: t.Status == "paused",
-		})
+		}
+		// 直链多线程分片位图：续传靠它跳过已完成分片（否则重下整片浪费时间）
+		if t.Source == "url" && len(t.urlHave) > 0 {
+			r.HaveB64 = dlBitSetB64(t.urlHave)
+		}
+		out = append(out, r)
 	}
 
 	for _, t := range dlM3u8TaskList() {
@@ -496,6 +501,14 @@ func dlRestoreMusic(r dlPersistRec) (retry bool) {
 		Status: r.Status, Bytes: r.Bytes, Totals: r.Totals, Err: r.Err,
 		Dir: r.Dir, At: at, songID: r.SongID,
 		kwItem: DlKwItem{Rid: r.Rid, Name: r.Song, Artist: r.Artist},
+		urlTotal: r.Totals,
+	}
+	// 直链：恢复分片位图（片数按总量与默认片长推算，恢复后按需重建）
+	if src == "url" && r.HaveB64 != "" && r.Totals > 0 {
+		n := int((r.Totals + dlURLChunkDefault - 1) / dlURLChunkDefault)
+		if n > 0 {
+			st.urlHave = dlBitSetFromB64(r.HaveB64, n)
+		}
 	}
 	dlMusStore.mu.Lock()
 	dlMusStore.tasks[id] = st
