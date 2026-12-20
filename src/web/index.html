@@ -1416,6 +1416,7 @@ function renderMediaPage(){
         (st.current ? ' · ' + esc(st.current.slice(0, 40)) : '') + '</span>';
     }else if(st.lastAt){
       detail = '扫描 ' + (st.total || 0) + ' · 重命名 ' + (st.renamed || 0) +
+        (st.deduped ? (' · 去重 ' + st.deduped) : '') +
         (isL ? (' · 写入歌词 ' + (st.tagged || 0)) : (isV ? '' : (' · 写标签 ' + (st.tagged || 0)))) +
         ' · 跳过 ' + (st.skipped || 0) +
         (st.unsupported ? (' · 不支持写标签 ' + st.unsupported) : '') +
@@ -1434,6 +1435,7 @@ function renderMediaPage(){
     if(!isV && t.writeTag) tags.push('<span class="badge badge-blue"><span class="dot"></span>回写标签</span>');
     if(t.organize) tags.push('<span class="badge badge-gray"><span class="dot"></span>自动归档</span>');
     if(!isV && t.flatten) tags.push('<span class="badge badge-gray"><span class="dot"></span>去除子目录</span>');
+    if(!isV && !isL && t.dedupe) tags.push('<span class="badge badge-blue"><span class="dot"></span>去重</span>');
 
     const when = st.lastAt ? new Date(st.lastAt).toLocaleString() : '—';
     const idArg = '\'' + esc(t.id) + '\'';
@@ -1499,6 +1501,7 @@ function openMediaForm(id, forceKind){
     '<label class="field-check"><input type="checkbox" id="md-fix" ' + ((!t || t.fix) ? 'checked' : '') + '> 字段纠错（歌名/歌手/专辑错位自动纠正，中英文歌手名统一为中文名）</label>' +
     '<label class="field-check"><input type="checkbox" id="md-online" ' + ((t && t.online) ? 'checked' : '') + '> 联网匹配元数据（MusicBrainz / iTunes，每首约 1 秒，结果与内置歌手库核对）</label>' +
     '<label class="field-check"><input type="checkbox" id="md-writetag" ' + ((!t || t.writeTag) ? 'checked' : '') + '> 同时把纠正后的信息写回文件标签</label>' +
+    '<label class="field-check"><input type="checkbox" id="md-dedupe" ' + ((t && t.dedupe) ? 'checked' : '') + '> 去重（同一首歌有重复文件时只保留音质最好的一份，其余重复歌曲会被删除）</label>' +
     '<div class="form-row"><label>命名模板<span style="color:var(--muted);font-weight:normal">（可用 {artist} {title} {album} {year} {track}）</span></label><input type="text" id="md-template" value="' + esc(t ? t.template : '{title} - {artist}') + '" placeholder="{title} - {artist}"></div>';
   const body =
     '<div class="form-row"><label>名称</label><input type="text" id="md-name" value="' + esc(t ? t.name : '') + '" placeholder="例如 电影整理"></div>' +
@@ -1510,7 +1513,7 @@ function openMediaForm(id, forceKind){
     (!isV && !isL ? '<label class="field-check"><input type="checkbox" id="md-flatten" ' + ((t && t.flatten) ? 'checked' : '') + '> 去除子目录（把子文件夹里的音乐全部平铺到任务目录，归档生成的「歌手/专辑」空目录会自动清理；与自动归档二选一）</label>' : '') +
     (!isL ? '<label class="field-check"><input type="checkbox" id="md-organize" ' + ((t && t.organize && !t.flatten) ? 'checked' : '') + '> ' + (isV ? '自动归档：剧集建「剧名 (年份)/Season 01」目录，电影归入「电影」，预告/花絮归入「extras」' : '归档到「歌手/专辑」目录') + '</label>' : '') +
     '<div class="form-row"><label>排除规则<span style="color:var(--muted);font-weight:normal">（逗号分隔，如 Sample,*.tmp）</span></label><input type="text" id="md-exclude" value="' + esc(t ? t.exclude : '') + '" placeholder="Sample,*.tmp"></div>' +
-    '<div style="font-size:12px;color:var(--text3);margin-top:6px">整理前建议先点「预览」看清改名结果；执行时只改名/移动/写标签，不会删除任何文件。</div>';
+    '<div style="font-size:12px;color:var(--text3);margin-top:6px">整理前建议先点「预览」看清改名结果；执行时只改名/移动/写标签，不删除文件（勾选「去重」时例外：只删除重复歌曲，每首保留音质最好的一份）。</div>';
   confirmDialog(id ? '编辑整理任务' : ('添加' + (isV ? '视频' : (isL ? '歌词' : '音频')) + '整理任务'), body, async ()=>{
     const gv = (eid)=>{ const el = document.getElementById(eid); return el ? el.value : ''; };
     const gc = (eid)=>{ const el = document.getElementById(eid); return el ? !!el.checked : false; };
@@ -1528,6 +1531,7 @@ function openMediaForm(id, forceKind){
       fix: (isV || isL) ? false : gc('md-fix'),
       online: isV ? false : gc('md-online'),
       writeTag: (isV || isL) ? false : gc('md-writetag'),
+      dedupe: (isV || isL) ? false : gc('md-dedupe'),
       template: (isV || isL) ? '' : gv('md-template').trim(),
       enabled: true,
     };
@@ -1547,7 +1551,8 @@ async function mediaPreview(id, flat){
     if(!items.length){ toast('没有需要整理的文件','ok'); return; }
     let html = '<div style="font-size:12.5px;color:var(--text2);line-height:1.7">扫描 <b>' + (j.total||0) + '</b> 个文件，<b>' + (j.changed||0) + '</b> 个将重命名' +
       (j.fixed ? ('，<b>' + j.fixed + '</b> 个文件名已规范、仅纠正标签字段') : '') +
-      (j.warn ? ('，<b>' + j.warn + '</b> 个有告警') : '') + '。</div>';
+      (j.warn ? ('，<b>' + j.warn + '</b> 个有告警') : '') +
+      (j.dedupe ? ('，<b>' + j.dedupe + '</b> 个重复歌曲将被删除（每首保留音质最好的一份）') : '') + '。</div>';
     if(j.note) html += '<div style="font-size:12px;color:var(--warning);line-height:1.6;margin-top:4px">' + esc(j.note) + '</div>';
     html += '<div class="mplan">' + items.map(it => {
       const fixes = (it.fixes || []).map(f => '<div class="fx">纠错 ' + esc(f.field) + '：' + esc(f.from || '空') + ' → ' + esc(f.to) + '（' + esc(f.why || '') + '）</div>').join('');

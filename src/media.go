@@ -44,6 +44,7 @@ type MediaTask struct {
 	WriteTag  bool   `json:"writeTag"`  // 音频：回写标签
 	Organize  bool   `json:"organize"`  // 归档到 歌手/专辑 或 剧集/Season
 	Flatten   bool   `json:"flatten"`   // 音频：去除子目录，全部平铺到任务目录（与 Organize 互斥）
+	Dedupe    bool   `json:"dedupe"`    // 音频：去重（同一首歌只保留音质最好的一份，其余重复文件删除）
 	Template  string `json:"template"`  // 音频命名模板
 	Exclude   string `json:"exclude"`   // 逗号分隔通配
 	Enabled   bool   `json:"enabled"`
@@ -59,6 +60,7 @@ type mediaOptions struct {
 	Organize bool
 	// Flatten：去除子目录，所有音频平铺到 Root（与 Organize 互斥）
 	Flatten  bool
+	Dedupe   bool // 去重：重复歌曲只保留最佳一份
 	Template string
 	// ArtistSecond：文件名里歌手在右侧（「歌名 - 歌手」）
 	ArtistSecond bool
@@ -83,6 +85,7 @@ type MediaState struct {
 	Skipped  int       `json:"skipped"`
 	Failed   int       `json:"failed"`
 	Unsupported int    `json:"unsupported"` // 该格式不支持写标签（不算失败）
+	Deduped     int    `json:"deduped"`     // 去重删除的重复歌曲数
 	Stopped     bool   `json:"stopped"`     // 用户手动停止（不算错误）
 	Current  string    `json:"current"`
 	LastAt   time.Time `json:"lastAt"`
@@ -469,13 +472,20 @@ func buildMediaPlan(path string, opts mediaOptions, reserved map[string]bool, ro
 func previewMediaTask(t MediaTask, limit int) (map[string]any, error) {
 	opts := mediaOptions{
 		Kind: t.Kind, UseMeta: t.UseMeta, Fix: t.Fix, Online: t.Online,
-		WriteTag: t.WriteTag, Organize: t.Organize, Flatten: t.Flatten, Template: t.Template,
+		WriteTag: t.WriteTag, Organize: t.Organize, Flatten: t.Flatten, Dedupe: t.Dedupe, Template: t.Template,
 		Root: t.Dir,
 	}
 	excludes := parseMediaExcludes(t.Exclude)
 	files, err := collectMediaFiles(t.Dir, t.Kind, t.Recursive, excludes, nil)
 	if err != nil {
 		return nil, err
+	}
+	// 去重预览（干跑不删）：从计划里剔除重复文件并提示数量
+	dedupeRemoved := 0
+	if t.Dedupe && t.Kind == "audio" {
+		var rm []string
+		files, rm = dedupeAudioFiles(files, true)
+		dedupeRemoved = len(rm)
 	}
 	if limit <= 0 {
 		limit = 300
@@ -516,6 +526,9 @@ func previewMediaTask(t MediaTask, limit int) (map[string]any, error) {
 		}
 	}
 	var notes []string
+	if dedupeRemoved > 0 {
+		notes = append(notes, fmt.Sprintf("去重：将删除 %d 个重复歌曲（同一首歌/同一音频只保留音质最好的一份）", dedupeRemoved))
+	}
 	if opts.Flatten {
 		notes = append(notes, "平铺模式：所有子目录里的音乐将集中到任务目录，整理后产生的空目录会自动清理")
 	}
@@ -531,7 +544,7 @@ func previewMediaTask(t MediaTask, limit int) (map[string]any, error) {
 	note := strings.Join(notes, "；")
 	return map[string]any{
 		"total": len(files), "changed": changed, "fixed": fixed, "warn": warnN,
-		"roleGuessed": guessedN,
+		"roleGuessed": guessedN, "dedupe": dedupeRemoved,
 		"items": items, "truncated": changed+fixed > len(items),
 		"onlineCapped": opts.Online && len(files) > onlineCap,
 		"note":         note,
@@ -544,7 +557,7 @@ func runMediaTask(t MediaTask) {
 	start := time.Now()
 	opts := mediaOptions{
 		Kind: t.Kind, UseMeta: t.UseMeta, Fix: t.Fix, Online: t.Online,
-		WriteTag: t.WriteTag, Organize: t.Organize, Flatten: t.Flatten, Template: t.Template,
+		WriteTag: t.WriteTag, Organize: t.Organize, Flatten: t.Flatten, Dedupe: t.Dedupe, Template: t.Template,
 		Root: t.Dir,
 	}
 	excludes := parseMediaExcludes(t.Exclude)
@@ -576,6 +589,24 @@ func runMediaTask(t MediaTask) {
 		st.Total = len(files)
 	})
 	mediaLog(id, fmt.Sprintf("发现 %d 个待整理文件", len(files)))
+
+	// 去重：先删重复歌曲，再做改名/写标签（保留音质最好的一份）
+	if opts.Dedupe && opts.Kind == "audio" {
+		var removed []string
+		files, removed = dedupeAudioFiles(files, false)
+		if len(removed) > 0 {
+			for i, p := range removed {
+				if i >= 8 {
+					mediaLog(id, fmt.Sprintf("· 去重删除重复歌曲……另 %d 个", len(removed)-8))
+					break
+				}
+				mediaLog(id, "· 去重删除重复歌曲："+filepath.Base(p))
+			}
+			mediaLog(id, fmt.Sprintf("去重完成：删除 %d 个重复歌曲，保留 %d 个", len(removed), len(files)))
+			remN := len(removed)
+			setMediaState(id, func(st *MediaState) { st.Total = len(files); st.Deduped = remN })
+		}
+	}
 
 	roles := detectRolesByDir(files, t.Template)
 	// 本地音频指纹索引：同一音频的不同副本，若某份标签完整可信，可用于纠正其它副本被改坏的歌名
