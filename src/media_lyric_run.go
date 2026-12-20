@@ -13,18 +13,19 @@ import (
 // lyricCollectForSong 为一首歌收集所有歌词候选（内嵌标签 / 同目录歌词文件 / 联网）。
 func lyricCollectForSong(songPath string, allLyricFiles []string, online bool) []lyricCandidate {
 	var cands []lyricCandidate
-
-	// 1) 内嵌歌词标签
-	if meta, err := ReadMediaMeta(songPath); err == nil && strings.TrimSpace(meta.Lyrics) != "" {
-		cands = append(cands, lyricCandidate{
-			Text: strings.TrimSpace(meta.Lyrics), Source: "tag",
-		})
-	}
-
-	// 2) 歌词文件：优先同目录（避免跨子目录误配），按匹配度由评分函数判定
 	songDir := filepath.Dir(songPath)
 	base := lyricBaseName(songPath)
 	title, artist := splitArtistTitle(base)
+
+	// 1) 内嵌歌词标签
+	if meta, err := ReadMediaMeta(songPath); err == nil && strings.TrimSpace(meta.Lyrics) != "" {
+		c := lyricCandidate{Text: strings.TrimSpace(meta.Lyrics), Source: "tag"}
+		// 内嵌歌词本身就来自这首歌，给满分匹配；仍需打分以参与排序
+		scoreCandidate(&c, title, artist)
+		cands = append(cands, c)
+	}
+
+	// 2) 歌词文件：优先同目录（避免跨子目录误配），按匹配度由评分函数判定
 	for _, p := range allLyricFiles {
 		if !strings.EqualFold(filepath.Dir(p), songDir) {
 			// 递归任务里允许子目录歌词，但大幅降权（评分里靠路径距离体现）

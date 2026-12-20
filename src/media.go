@@ -913,17 +913,24 @@ func (s *Server) handleMediaRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 歌词整理：独立预览与执行器（与音频重命名/标签整理是两回事）
-	if task.Kind == "lyric" {
-		if dry {
-			res, err := previewLyricTask(task, 300)
-			if err != nil {
-				fail(w, 500, "扫描失败："+err.Error())
-				return
-			}
-			ok(w, res)
+	// 预览（dry=1）：只生成整理计划，绝不启动整理任务、绝不占用 busy。
+	// 注意：必须对 audio/video/lyric 全部分流。此前只对 lyric 做了 dry 分流，
+	// 音频/视频的预览请求会穿透到下面的 runMediaTask —— 表现为「一预览就触发
+	// 真正整理、占用 busy、二次点击提示正在运行、没确认就改了文件」。
+	if dry {
+		var res map[string]any
+		var err error
+		if task.Kind == "lyric" {
+			res, err = previewLyricTask(task, 300)
+		} else {
+			res, err = previewMediaTask(task, 300)
+		}
+		if err != nil {
+			fail(w, 500, "扫描失败："+err.Error())
 			return
 		}
+		ok(w, res)
+		return
 	}
 
 	mediaStore.mu.Lock()
