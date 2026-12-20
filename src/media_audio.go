@@ -101,9 +101,46 @@ func planAudioRename(path string, opts mediaOptions, reserved map[string]bool) (
 		plan.RoleGuessed = true
 	}
 
+	// 1.5) 本地音频指纹提示：同一音频的其它副本有完整可信标签时，直接采用
+	// （不依赖网络，且是同一份音频数据，比在线匹配可靠）
+	if hint, ok := hintByAudio(opts.FPHints, path); ok {
+		if strings.TrimSpace(hint.Title) != "" && strings.TrimSpace(hint.Artist) != "" {
+			if hint.Title != corrected.Meta.Title {
+				corrected.Fixes = append(corrected.Fixes, mediaFix{
+					Field: "title", From: corrected.Meta.Title, To: hint.Title,
+					Why: "本地音频指纹相同，按另一份完整标签的副本纠正歌名",
+				})
+			}
+			corrected.Meta.Title = hint.Title
+			corrected.Meta.Artist = hint.Artist
+			if corrected.Meta.Album == "" {
+				corrected.Meta.Album = hint.Album
+			}
+			corrected.Confidence = 0.95
+		}
+	}
+
 	// 2) 在线补全（MusicBrainz → iTunes）
 	if opts.Online {
+		localDur := meta.Duration // 本地音频时长（文件本身，不受标签纠错影响）
+		if localDur <= 0 {
+			localDur = corrected.Meta.Duration
+		}
 		if online := matchMusicOnline(corrected.Meta.Title, corrected.Meta.Artist, corrected.Meta.Album); online.OK {
+			// 时长消歧（严谨）：在线歌名与本地时长明显不符时，只有在同歌手曲目里
+			// 找到唯一且高度吻合的曲目才纠正歌名；否则保留原歌名，绝不采用可疑结果。
+			if localDur > 0 && online.Meta.Duration > 0 && !durationClose(localDur, online.Meta.Duration) {
+				if durationCorrectMetaStrict(&online.Meta, localDur, corrected.Meta.Album, corrected.Meta.Year) {
+					corrected.Fixes = append(corrected.Fixes, mediaFix{
+						Field: "title", From: corrected.Meta.Title, To: online.Meta.Title,
+						Why: "原歌名与音频时长不符，按同歌手曲目时长唯一匹配纠正",
+					})
+				} else {
+					// 不确定：保留本地歌名，只取在线的无害信息（封面/时长）
+					online.Meta.Title = corrected.Meta.Title
+					plan.Warn = "在线匹配歌名与音频时长不符，已保留原歌名（避免改错）"
+				}
+			}
 			corrected = mergeCorrected(corrected, online.Meta, true)
 			if online.Lyrics != "" && corrected.Meta.Lyrics == "" {
 				corrected.Meta.Lyrics = online.Lyrics

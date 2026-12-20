@@ -257,8 +257,19 @@ var mediaAudioExts = map[string]bool{
 func IsVideoExt(path string) bool { return mediaVideoExts[strings.ToLower(filepath.Ext(path))] }
 func IsAudioExt(path string) bool { return mediaAudioExts[strings.ToLower(filepath.Ext(path))] }
 
-// ReadMediaMeta 读取媒体元数据（自动识别格式）
+// ReadMediaMeta 读取媒体元数据（自动识别格式），最后补探测音频时长
 func ReadMediaMeta(path string) (MediaMeta, error) {
+	m, err := readMediaMetaRaw(path)
+	if m.Duration <= 0 && IsAudioExt(path) {
+		if d := detectAudioDuration(path); d > 0 {
+			m.Duration = d
+		}
+	}
+	return m, err
+}
+
+// readMediaMetaRaw 读取媒体元数据（不含时长兜底）
+func readMediaMetaRaw(path string) (MediaMeta, error) {
 	var m MediaMeta
 	format := sniffFormat(path)
 	ext := strings.ToLower(filepath.Ext(path))

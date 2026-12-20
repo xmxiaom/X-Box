@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,8 @@ type mediaOptions struct {
 	// Root：任务的根目录。归档一律以它为基准，
 	// 不能用"文件当前所在目录"，否则递归整理会一层层套娃
 	Root string
+	// FPHints：本地音频指纹 → 可信元数据（同一音频的不同副本，用于纠正被改错的歌名）
+	FPHints map[string]MediaMeta
 }
 
 // MediaState 任务运行状态（供前端轮询）
@@ -571,6 +574,11 @@ func runMediaTask(t MediaTask) {
 	mediaLog(id, fmt.Sprintf("发现 %d 个待整理文件", len(files)))
 
 	roles := detectRolesByDir(files, t.Template)
+	// 本地音频指纹索引：同一音频的不同副本，若某份标签完整可信，可用于纠正其它副本被改坏的歌名
+	opts.FPHints = buildFingerprintHints(files, excludes, nil)
+	if len(opts.FPHints) > 0 {
+		mediaLog(id, "已建立本地音频指纹索引（"+strconv.Itoa(len(opts.FPHints))+" 首可信歌曲）")
+	}
 	reserved := map[string]bool{}
 	// 标签写入失败按原因聚合：同一原因只打前 3 条，末尾给汇总，避免刷屏
 	tagFailByReason := map[string]int{}

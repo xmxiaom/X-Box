@@ -126,22 +126,75 @@ func lyricSimilarity(a, b string) float64 {
 	return 0.5 * float64(n) / float64(max(len(na), len(nb)))
 }
 
-// splitArtistTitle 从「歌名 - 歌手」或「歌手 - 歌名」里拆出两者。
-// 用现有目录内重复度不可得时，默认「歌名 - 歌手」（与项目命名模板一致）。
+// lyricStripVersionNoise 去掉文件名里的版本/来源标注：
+// (Live at ...)/(Cover-...)/(抖音版)/(1)/【...】等，保留核心歌名与歌手。
+func lyricStripVersionNoise(s string) string {
+	s = stripCollisionSuffix(strings.TrimSpace(s))
+	// 括号/方括号标注：只要内容是版本/来源类，就去掉整个括号
+	pat := regexp.MustCompile(`[\(\[（【][^\)\]）】]{0,80}[\)\]）】]`)
+	s = pat.ReplaceAllStringFunc(s, func(seg string) string {
+		low := strings.ToLower(seg)
+		for _, kw := range []string{
+			"live", "cover", "翻唱", "现场", "演唱会", "抖音", "版", "inst", "伴奏",
+			"remix", "mix", "acoustic", "官方", "official", "mv", "hd", "1080p", "720p",
+			"中字", "字幕", "无损", "纯音乐", "ktv", "dj", "电音",
+		} {
+			if strings.Contains(low, strings.ToLower(kw)) {
+				return " "
+			}
+		}
+		return seg
+	})
+	// 末尾的序号 (1)/(2) 已由 stripCollisionSuffix 处理；再清理多余分隔符与空白
+	s = regexp.MustCompile(`\s{2,}`).ReplaceAllString(s, " ")
+	s = regexp.MustCompile(`^\s*[-_–—]+\s*|\s*[-_–—]+\s*$`).ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
+// splitArtistTitle 从文件名拆出歌名与歌手。
+// 优先用音频整理里成熟的 parseAudioCandidates（能识别内置歌手库、反序、专辑），
+// 再剥掉版本噪音；失败时退回简单分隔拆分。
 func splitArtistTitle(base string) (title, artist string) {
-	base = strings.TrimSpace(base)
-	// 优先按常见分隔符拆
+	clean := lyricStripVersionNoise(base)
+	if clean == "" {
+		clean = base
+	}
+	// 先按「歌名 - 歌手」做简单拆分（与本项目的命名模板一致）：
+	// 若右侧命中内置歌手库，就确定是歌手；否则用 parseAudioCandidates 的结果兜底。
+	simpleL, simpleR := "", ""
 	for _, sep := range []string{" - ", " – ", " — ", "_", "-"} {
-		if i := strings.Index(base, sep); i > 0 {
-			l := strings.TrimSpace(base[:i])
-			r := strings.TrimSpace(base[i+len(sep):])
+		if i := strings.Index(clean, sep); i > 0 {
+			l, r := strings.TrimSpace(clean[:i]), strings.TrimSpace(clean[i+len(sep):])
 			if l != "" && r != "" {
-				// 项目模板是「歌名 - 歌手」：左标题右歌手
-				return l, r
+				simpleL, simpleR = l, r
+				break
 			}
 		}
 	}
-	return base, ""
+	if simpleL != "" && (isKnownArtist(simpleR) || !isKnownArtist(simpleL)) {
+		return lyricStripVersionNoise(simpleL), lyricStripVersionNoise(simpleR)
+	}
+
+	c := parseAudioCandidates(clean, false)
+	if c.HasTitle {
+		title = strings.TrimSpace(lyricStripVersionNoise(c.Title))
+		if title == "" {
+			title = c.Title
+		}
+	}
+	if c.HasArtist {
+		artist = strings.TrimSpace(lyricStripVersionNoise(c.Artist))
+		if artist == "" {
+			artist = c.Artist
+		}
+	}
+	if title != "" {
+		return title, artist
+	}
+	if simpleL != "" {
+		return lyricStripVersionNoise(simpleL), lyricStripVersionNoise(simpleR)
+	}
+	return clean, ""
 }
 
 // lyricQuality 歌词文本质量评分（0~1）：LRC 时间戳、行数、长度、是否像歌词
@@ -218,8 +271,8 @@ func scoreCandidate(c *lyricCandidate, title, artist string) {
 		// 内嵌/联网：本来就来自这首歌，匹配度视为满分
 		match = 1
 	} else {
-		base := lyricNormalize(lyricBaseName(c.Path))
-		t, a := lyricNormalize(title), lyricNormalize(artist)
+		base := lyricNormalize(lyricStripVersionNoise(lyricBaseName(c.Path)))
+		t, a := lyricNormalize(lyricStripVersionNoise(title)), lyricNormalize(lyricStripVersionNoise(artist))
 		if t == "" {
 			match = 0.3
 		} else if strings.Contains(base, t) {
