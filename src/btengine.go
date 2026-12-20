@@ -1996,6 +1996,8 @@ func dlUnifiedTasks() []DlTaskView {
 		switch t.Source {
 		case "kuwo":
 			sub = "kuwo"
+		case "direct":
+			sub = "direct"
 		case "url":
 			sub = "url"
 			typ = "video" // 直链下载归到视频/下载列表（用户从下载列表添加）

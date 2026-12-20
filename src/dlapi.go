@@ -86,6 +86,7 @@ func (s *Server) handleDlConfigGet(w http.ResponseWriter, r *http.Request) {
 	ok(w, map[string]any{
 		"videoDir": cfg.VideoDir,
 		"musicDir": cfg.MusicDir,
+		"musicFullAlbum": cfg.MusicFullAlbum,
 		"maxTasks": cfg.MaxTasks,
 		"maxConns": cfg.MaxConns,
 		"pipeline": cfg.Pipeline,
@@ -152,6 +153,11 @@ func (s *Server) handleDlConfigSave(w http.ResponseWriter, r *http.Request) {
 	if v, has := in["pipeline"]; has {
 		cfg.Pipeline = toInt(v)
 	}
+	if v, has := in["musicFullAlbum"]; has {
+		if b, okb := v.(bool); okb {
+			cfg.MusicFullAlbum = b
+		}
+	}
 	if err := saveDlConfig(cfg); err != nil {
 		fail(w, 500, "配置写入失败："+err.Error())
 		return
@@ -161,6 +167,7 @@ func (s *Server) handleDlConfigSave(w http.ResponseWriter, r *http.Request) {
 	ok(w, map[string]any{
 		"videoDir": cfg.VideoDir,
 		"musicDir": cfg.MusicDir,
+		"musicFullAlbum": cfg.MusicFullAlbum,
 		"maxTasks": cfg.MaxTasks,
 		"maxConns": cfg.MaxConns,
 		"pipeline": cfg.Pipeline,
@@ -559,6 +566,20 @@ func (s *Server) handleDlMusicSearch(w http.ResponseWriter, r *http.Request) {
 	if page < 1 {
 		page = 1
 	}
+	// 全量下载模式：按歌手名搜索该歌手的专辑列表
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("mode")), "album") {
+		ctxA, cancelA := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancelA()
+		resp, err := dlMusAlbumSearch(ctxA, q, page)
+		if err != nil {
+			fail(w, 502, "搜索失败："+err.Error())
+			return
+		}
+		resp["dir"] = dlMusMusicDir(loadDlConfig())
+		dlSearchLastSave("music", resp)
+		ok(w, resp)
+		return
+	}
 	items, count, err := dlMusSearch(r.Context(), q, page)
 	if err != nil {
 		fail(w, 502, "搜索失败："+err.Error())
@@ -694,6 +715,35 @@ func (s *Server) handleDlMusicStart(w http.ResponseWriter, r *http.Request) {
 	}
 	dlPersistTouch()
 	ok(w, map[string]any{"task": st, "msg": msg, "dup": dup})
+}
+
+// handleDlMusicAlbum POST /api/dlmusic/album
+// 全量下载：albumId → 后台逐首选最佳源并加入音乐任务队列
+func (s *Server) handleDlMusicAlbum(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+	if err != nil {
+		fail(w, 400, "读取请求失败")
+		return
+	}
+	var in struct {
+		AlbumID   int64  `json:"albumId"`
+		AlbumName string `json:"albumName"`
+		Artist    string `json:"artist"`
+	}
+	if json.Unmarshal(body, &in) != nil || in.AlbumID <= 0 {
+		fail(w, 400, "缺少专辑信息")
+		return
+	}
+	cfg := loadDlConfig()
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	res, err := dlMusAlbumDownload(ctx, cfg, in.AlbumID, strings.TrimSpace(in.AlbumName), strings.TrimSpace(in.Artist))
+	if err != nil {
+		fail(w, 502, "专辑下载失败："+err.Error())
+		return
+	}
+	dlPersistTouch()
+	ok(w, res)
 }
 
 // handleDlMusicTasks GET /api/dlmusic/tasks（数据源同一视图，music 过滤）

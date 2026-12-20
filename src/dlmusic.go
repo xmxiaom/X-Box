@@ -388,9 +388,10 @@ func dlMusUniquePath(dir, name string) string {
 
 // dlMusReq 一次下载请求（source=netease 用 SongID；source=kuwo 用 Kw.Rid）
 type dlMusReq struct {
-	Source string    `json:"source"` // netease / kuwo
+	Source string    `json:"source"` // netease / kuwo / direct（解析好的直链，走 URL 字段）
 	SongID int64     `json:"id"`
 	Kw     DlKwItem  `json:"-"`
+	URL    string    `json:"-"` // source=direct 时的音频直链
 	Name   string    `json:"name"`
 	Artist string    `json:"artist"`
 }
@@ -404,6 +405,13 @@ func dlMusKey(source string, songID int64, kw DlKwItem) string {
 			return "kuwo:" + kw.Rid
 		}
 		return "kuwo:" + kw.Name + "/" + kw.Artist
+	}
+	if source == "direct" {
+		// 直链来自不同聚合源，URL 每次签名会变：按歌名+歌手去重
+		if kw.Name != "" {
+			return "direct:" + kw.Name + "/" + kw.Artist
+		}
+		return "direct:" + strconv.FormatInt(songID, 10)
 	}
 	if songID > 0 {
 		return "netease:" + strconv.FormatInt(songID, 10)
@@ -453,6 +461,7 @@ func dlMusStartDedup(cfg DlConfig, req dlMusReq) (*DlMusicTask, bool, error) {
 		Song:   req.Name,
 		Artist: req.Artist,
 		Source: req.Source,
+		URL:    req.URL,
 		Path:   path,
 		Status: "pending", // 交给 dlMusLaunch 置 running（若直接置 running，launch 会误判「已在跑」而不启动）
 		Dir:    dir,
@@ -500,6 +509,8 @@ func dlMusLaunch(st *DlMusicTask) {
 			dlURLDoDownload(ctx, st, gen)
 		case "kuwo":
 			dlMusDoDownloadKuwo(ctx, st, st.kwItem, gen)
+		case "direct":
+			dlMusDoDownloadDirect(ctx, st, gen)
 		default:
 			dlMusDoDownload(ctx, st, st.songID, gen)
 		}
@@ -630,6 +641,79 @@ func dlMusDoDownloadKuwo(ctx context.Context, st *DlMusicTask, it DlKwItem, gen 
 	if resp.StatusCode != 200 && resp.StatusCode != 206 {
 		resp.Body.Close()
 		finalize("error", fmt.Sprintf("HTTP %d", resp.StatusCode))
+		return
+	}
+	if resp.StatusCode == 200 && off > 0 {
+		off = 0
+	}
+	dlMusStreamBody(ctx, st, resp, finalize, off)
+}
+
+// dlMusDirectReferer 直链源的 Referer（部分 CDN 校验来源）
+func dlMusDirectReferer(u string) string {
+	low := strings.ToLower(u)
+	switch {
+	case strings.Contains(low, "migu.cn"):
+		return "https://music.migu.cn/"
+	case strings.Contains(low, "qqmusic.qq.com"), strings.Contains(low, "y.qq.com"):
+		return "https://y.qq.com/"
+	case strings.Contains(low, "kuwo.cn"):
+		return "https://www.kuwo.cn/"
+	case strings.Contains(low, "music.126.net"):
+		return "https://music.163.com/"
+	case strings.Contains(low, "kugou.com"):
+		return "https://www.kugou.com/"
+	case strings.Contains(low, "jbsou.cn"):
+		return "https://www.jbsou.cn/"
+	}
+	return ""
+}
+
+// dlMusDoDownloadDirect 直链源下载（jbsou 解析出的 QQ/酷我/网易/酷狗直链、咪咕直链）：
+// 流式写 .part，支持暂停续传（Range）与取消；无整体超时（靠 ctx 控制）。
+func dlMusDoDownloadDirect(ctx context.Context, st *DlMusicTask, gen int) {
+	defer dlMusRecoverPanic(st)
+	defer dlMusEndRound(st, gen)
+	finalize := func(status, errMsg string) {
+		st.Status = status
+		st.Err = errMsg
+		st.At = time.Now()
+	}
+	if strings.TrimSpace(st.URL) == "" {
+		finalize("error", "缺少直链地址")
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", st.URL, nil)
+	if err != nil {
+		finalize("error", err.Error())
+		return
+	}
+	req.Header.Set("User-Agent", dlDefaultUA)
+	if ref := dlMusDirectReferer(st.URL); ref != "" {
+		req.Header.Set("Referer", ref)
+	}
+	off := dlMusPartOffset(st)
+	if off > 0 {
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(off, 10)+"-")
+	}
+	client := &http.Client{Transport: dlHTTP.Transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			dlMusInterrupted(st, finalize)
+		} else {
+			finalize("error", "下载失败："+err.Error())
+		}
+		return
+	}
+	if resp.StatusCode != 200 && resp.StatusCode != 206 {
+		resp.Body.Close()
+		finalize("error", fmt.Sprintf("HTTP %d", resp.StatusCode))
+		return
+	}
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.Contains(ct, "text/html") {
+		resp.Body.Close()
+		finalize("error", "返回 HTML（直链已失效或受限）")
 		return
 	}
 	if resp.StatusCode == 200 && off > 0 {

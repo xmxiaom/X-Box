@@ -25,6 +25,9 @@ type DlConfig struct {
 	MaxTasks int `json:"maxTasks,omitempty"` // 同时下载的任务数（1-8，默认 3）
 	MaxConns int `json:"maxConns,omitempty"` // 单任务的并发连接数（4-64，默认 24，v1.3.53 提速）
 	Pipeline int `json:"pipeline,omitempty"` // 单连接的挂起块数（4-48，默认 24，v1.3.53 提速）
+
+	// MusicFullAlbum 全量下载：勾选后歌曲搜索按歌手名查专辑，一键下载整张专辑
+	MusicFullAlbum bool `json:"musicFullAlbum,omitempty"`
 }
 
 // dlConfigPath 配置文件路径

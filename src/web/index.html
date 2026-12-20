@@ -4226,6 +4226,7 @@ function dlConcurrencyPayload(pfx){
 let dlMTimer = null, dlMPage = 1, dlMLastQ = '';
 // 最近一次搜索结果留存（v1.3.49）：切页/重开应用不丢
 let dlMLastResult = null, dlMRestoreSeq = 0;
+let dlMAlbumMode = false; // 全量下载模式（来自设置 musicFullAlbum）：按歌手名搜专辑
 
 function dlMusicRender(){
   const pane = document.getElementById('media-pane-mdl');
@@ -4237,11 +4238,24 @@ function dlMusicRender(){
       '<button class="btn btn-outline" onclick="dlListModalOpen(\'music\')">下载列表</button>' +
       '<button class="btn btn-outline" onclick="dlMusicOpenSettings()">设置</button>' +
     '</div>' +
+    '<div id="dlm-mode" style="font-size:12px;color:var(--primary);margin-bottom:6px"></div>' +
     '<div id="dlm-status" style="font-size:12px;color:var(--text3);margin-bottom:8px"></div>' +
     '<div id="dlm-results"></div>';
   const kw = document.getElementById('dlm-kw');
   if(kw && dlMLastQ) kw.value = dlMLastQ;
   dlMusicRestore(); // 恢复上次搜索结果（内存 → 服务端缓存）
+  dlMRefreshMode(); // 读取「全量下载」设置，切换搜索提示
+}
+
+async function dlMRefreshMode(){
+  try{
+    const j = await api('/api/dl/config');
+    dlMAlbumMode = !!(j && j.musicFullAlbum);
+    const kw = document.getElementById('dlm-kw');
+    if(kw) kw.placeholder = dlMAlbumMode ? '输入歌手名搜索专辑（全量下载）' : '搜索歌名 / 歌手';
+    const st = document.getElementById('dlm-mode');
+    if(st) st.textContent = dlMAlbumMode ? '全量下载已开启：搜索歌手名 → 展示该歌手的专辑 → 点击即可下载整张专辑' : '';
+  }catch(e){}
 }
 
 function dlMusicRestore(){
@@ -4273,8 +4287,9 @@ async function dlMusicSearch(page){
   if(dlMPage > 1 && !kw) return;
   document.getElementById('dlm-go').disabled = true;
   try{
-    const j = await api('/api/dlmusic/search?q=' + encodeURIComponent(kw) + '&page=' + dlMPage, {timeoutMs: 20000});
-    dlMLastResult = {q: kw, page: dlMPage, j: j}; // 留存本次结果（切页/重开可恢复）
+    const url = '/api/dlmusic/search?q=' + encodeURIComponent(kw) + '&page=' + dlMPage + (dlMAlbumMode ? '&mode=album' : '');
+    const j = await api(url, {timeoutMs: dlMAlbumMode ? 30000 : 20000});
+    dlMLastResult = {q: kw, page: dlMPage, mode: j.mode || '', j: j}; // 留存本次结果（切页/重开可恢复）
     dlMRenderResults(j);
   }catch(e){
     document.getElementById('dlm-results').innerHTML = '<div class="empty">搜索失败：' + esc(e.message) + '</div>';
@@ -4284,6 +4299,7 @@ async function dlMusicSearch(page){
 }
 
 function dlMRenderResults(j){
+  if(j && j.mode === 'album'){ dlMRenderAlbums(j); return; }
   const items = j.items || [];
   const st = document.getElementById('dlm-status');
   if(st){
@@ -4339,6 +4355,54 @@ function dlMRenderResults(j){
     html += '<div style="font-size:12px;color:var(--text3);margin-top:8px">磁力区为空（源未收录该歌时），可在「视频下载」板块用歌名关键词手动搜磁力。</div>';
   }
   box.innerHTML = html;
+}
+
+// 全量下载：专辑结果渲染（歌手 → 专辑列表 → 下载整张专辑）
+function dlMRenderAlbums(j){
+  const albums = j.albums || [];
+  const artist = j.artist || {};
+  const st = document.getElementById('dlm-status');
+  if(st){
+    st.textContent = '歌手 ' + (artist.name || j.q || '') + ' · 共 ' + (j.count || albums.length) + ' 张专辑 · 第 ' + (j.page || 1) + ' 页 · 下载目录 ' + (j.dir || '未设置');
+  }
+  const box = document.getElementById('dlm-results');
+  if(!albums.length){
+    box.innerHTML = '<div class="empty">' + esc(j.msg || '没有找到该歌手的专辑，换个歌手名试试') + '</div>';
+    return;
+  }
+  const fmtDay = ms => {
+    if(!ms) return '';
+    const d = new Date(Number(ms));
+    if(isNaN(d.getTime())) return '';
+    return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+  };
+  const html = '<div class="tblwrap"><table class="tbl"><thead><tr><th>专辑名称</th><th style="width:20%">歌手</th><th style="width:10%">曲目</th><th style="width:14%">发行时间</th><th style="width:16%"></th></tr></thead><tbody>' +
+    albums.map(a => {
+      const payload = JSON.stringify({albumId: Number(a.id), albumName: String(a.name), artist: String(a.artist || artist.name || '')}).replace(/'/g, "\\'");
+      return '<tr><td style="max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(a.name) + '</td>' +
+        '<td style="max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(a.artist || artist.name || '') + '</td>' +
+        '<td>' + (a.size ? (a.size + ' 首') : '-') + '</td>' +
+        '<td>' + esc(fmtDay(a.publishTime)) + '</td>' +
+        '<td><button class="btn btn-primary btn-sm" onclick=\'dlMusicAlbumDL(' + payload + ', this)\'>下载整张专辑</button></td></tr>';
+    }).join('') + '</tbody></table></div>' +
+    '<div style="display:flex;gap:8px;justify-content:center;margin-top:10px">' +
+      '<button class="btn btn-outline btn-sm" ' + ((j.page||1) <= 1 ? 'disabled' : '') + ' onclick="dlMusicSearch(' + ((j.page||1) - 1) + ')">上一页</button>' +
+      '<button class="btn btn-outline btn-sm" ' + (albums.length < 30 ? 'disabled' : '') + ' onclick="dlMusicSearch(' + ((j.page||1) + 1) + ')">下一页</button>' +
+    '</div>';
+  box.innerHTML = html;
+}
+
+async function dlMusicAlbumDL(a, btn){
+  if(btn){ btn.disabled = true; btn.textContent = '正在添加…'; }
+  try{
+    const j = await apiRetry('/api/dlmusic/album', {method:'POST', body: JSON.stringify(a), timeoutMs: 120000});
+    toast(j.msg || ('已开始后台下载专辑：' + (a.albumName || '')), 'ok');
+    dlListRefresh();
+  }catch(e){
+    toast(e.message || '下载失败', 'err');
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = '下载整张专辑'; }
+  }
 }
 
 // 音乐板块磁力条目缓存
@@ -4431,17 +4495,20 @@ async function dlMusicOpenSettings(){
     const j = await apiRetry('/api/dl/config');
     dlVCfg = j;
     const body = dlConcurrencyFieldsHTML('dlm') +
+      '<label class="field-check" style="margin-bottom:8px"><input type="checkbox" id="dlm-fullalbum" ' + (dlVCfg.musicFullAlbum ? 'checked' : '') + '> 全量下载（勾选后：按歌手名搜索 → 展示该歌手的专辑 → 一键下载整张专辑的全部音乐，自动选音质最好的 mp3 与最快源）</label>' +
       '<div class="form-row"><label>音乐下载目录<span style="color:var(--muted);font-weight:normal">（mp3 保存位置）</span></label>' +
         '<div style="display:flex;gap:8px"><input type="text" id="dlm-dir" value="' + esc(dlVCfg.musicDir || '') + '" placeholder="' + esc((dlVCfg.suggest || {}).music || '/vol1/1000/downloads/music') + '" style="flex:1;min-width:0">' +
         '<button class="btn btn-outline btn-sm" style="flex:0 0 auto" onclick="openDirPicker(function(p){document.getElementById(\'dlm-dir\').value=p})">选择</button></div></div>' +
       '<div style="font-size:12px;color:var(--text3);line-height:1.6">建议放到媒体库目录下的独立子目录（如 /vol1/1000/music/inbox），下完可交给「音乐管理」统一规范命名。并发设置与「视频下载设置」共用同一份配置。</div>';
     confirmDialog('音乐下载设置', body, async ()=>{
       const dir = document.getElementById('dlm-dir').value.trim();
-      const payload = {musicDir: dir};
+      const fullEl = document.getElementById('dlm-fullalbum');
+      const payload = {musicDir: dir, musicFullAlbum: !!(fullEl && fullEl.checked)};
       Object.assign(payload, dlConcurrencyPayload('dlm'));
       try{
         const j2 = await apiRetry('/api/dl/config', {method:'POST', body: JSON.stringify(payload)});
         dlVCfg = j2;
+        dlMAlbumMode = !!j2.musicFullAlbum;
         toast('已保存','ok');
         dlMusicRender();
       }catch(e){ toast(e.message,'err'); }
