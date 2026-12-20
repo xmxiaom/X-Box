@@ -746,6 +746,19 @@ func seriesEpisodeDir(dir string, info mediaInfo, hint mediaInfo) string {
 
 // uniquePath 避免目标重名：已存在则加 (1)、(2) 后缀。
 // origin 是源文件路径——目标等于自身时不算冲突（否则已规范的文件会被改成 "xxx (1)"）。
+// sameFilePath 判断两个路径是否指向同一文件（大小写/分隔符差异在 Windows 上需归一）
+func sameFilePath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	aa, errA := filepath.Abs(a)
+	bb, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(aa, bb)
+}
+
 func uniquePath(origin, path string, reserved map[string]bool) string {
 	if path == origin {
 		return path
@@ -759,8 +772,10 @@ func uniquePath(origin, path string, reserved map[string]bool) string {
 	base := strings.TrimSuffix(path, ext)
 	for i := 1; i < 1000; i++ {
 		cand := fmt.Sprintf("%s (%d)%s", base, i, ext)
-		if cand == origin {
-			return cand
+		// 候选就是源文件自己：说明「目标名已被本文件占用」，无需改名。
+		// 绝不能返回 cand——那会把源文件改名成带序号副本，每次整理再生成一个新序号，无限增长。
+		if sameFilePath(cand, origin) {
+			return origin
 		}
 		if !reserved[cand] {
 			if _, err := os.Stat(cand); err != nil {

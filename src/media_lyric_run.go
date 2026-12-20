@@ -95,13 +95,20 @@ func previewLyricTask(t MediaTask, limit int) (map[string]any, error) {
 	}
 	items := make([]lyricPlanItem, 0, len(files))
 	changed := 0
+	// 预览也按任务配置联网（否则用户开了联网却看到 0，误以为功能坏了）；
+	// 但限制联网首数，避免大目录预览等太久。
+	onlinePreviewLeft := 30
 	for i, p := range files {
 		if limit > 0 && i >= limit {
 			break
 		}
 		base := lyricBaseName(p)
 		title, artist := splitArtistTitle(base)
-		cands := lyricCollectForSong(p, lyricFiles, false) // 预览不联网，避免慢
+		useOnline := t.Online && onlinePreviewLeft > 0
+		if useOnline {
+			onlinePreviewLeft--
+		}
+		cands := lyricCollectForSong(p, lyricFiles, useOnline)
 		best := pickBestLyric(cands)
 		it := lyricPlanItem{Song: filepath.Base(p), Path: p, Title: title, Artist: artist, Candidates: len(cands)}
 		if best != nil {

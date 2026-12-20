@@ -193,7 +193,19 @@ func planAudioRename(path string, opts mediaOptions, reserved map[string]bool) (
 		}
 		newDir = audioDirFor(base, m)
 	}
-	target := uniquePath(path, filepath.Join(newDir, newName), reserved)
+	// 目标文件已存在时：若它与源文件是同一首歌（音频指纹相同），保留源文件原名，
+	// 不再生成 (1)(2)(3)… 副本——否则每次整理都会多出一个序号文件，无限增长。
+	wantPath := filepath.Join(newDir, newName)
+	if !sameFilePath(wantPath, path) {
+		if _, err := os.Stat(wantPath); err == nil {
+			if fpA, okA := fingerprintOf(path); okA {
+				if fpB, okB := fingerprintOf(wantPath); okB && audioFingerprintDigest(fpA) == audioFingerprintDigest(fpB) {
+					wantPath = path // 同一首歌的重复文件，不动
+				}
+			}
+		}
+	}
+	target := uniquePath(path, wantPath, reserved)
 
 	plan.NewPath = target
 	plan.NewName = filepath.Base(target)

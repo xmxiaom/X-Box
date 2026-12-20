@@ -472,7 +472,103 @@ func pickBestRecording(cands []mbRecording, title, artist string) mbRecording {
 	return best
 }
 
-// fetchLyricsFor 匹配到歌手/歌名后取歌词（带重试：先按原样，再按修正后的组合）
+// fetchLyricsNetease 网易云公开歌词接口（免密钥），中文歌覆盖率高。
+// 先搜索 song id，再取 lrc 歌词；只取文本，不写任何状态。
+func fetchLyricsNetease(artist, title string) string {
+	q := strings.TrimSpace(title)
+	if artist != "" {
+		q = artist + " " + q
+	}
+	if q == "" {
+		return ""
+	}
+	v := url.Values{}
+	v.Set("s", q)
+	v.Set("type", "1")
+	v.Set("offset", "0")
+	v.Set("limit", "5")
+	req, err := http.NewRequest("POST", "https://music.163.com/api/search/get/web", strings.NewReader(v.Encode()))
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", mediaUserAgent)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", "https://music.163.com/")
+	resp, err := mediaHTTP.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return ""
+	}
+	var sr struct {
+		Result struct {
+			Songs []struct {
+				ID   int64  `json:"id"`
+				Name string `json:"name"`
+				Ar   []struct{ Name string `json:"name"` } `json:"artists"`
+			} `json:"songs"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(b, &sr) != nil || len(sr.Result.Songs) == 0 {
+		return ""
+	}
+	// 选歌手/歌名最匹配的一首
+	bestID := int64(0)
+	bestScore := -1.0
+	for _, s := range sr.Result.Songs {
+		sc := similarity(strings.ToLower(s.Name), strings.ToLower(title))
+		if artist != "" && len(s.Ar) > 0 {
+			sc = 0.7*sc + 0.3*similarity(strings.ToLower(s.Ar[0].Name), strings.ToLower(artist))
+		}
+		if sc > bestScore {
+			bestScore, bestID = sc, s.ID
+		}
+	}
+	if bestID <= 0 {
+		return ""
+	}
+	lr := "https://music.163.com/api/song/lyric?id=" + strconv.FormatInt(bestID, 10) + "&lv=1&kv=1&tv=-1"
+	req2, err := http.NewRequest("GET", lr, nil)
+	if err != nil {
+		return ""
+	}
+	req2.Header.Set("User-Agent", mediaUserAgent)
+	req2.Header.Set("Referer", "https://music.163.com/")
+	resp2, err := mediaHTTP.Do(req2)
+	if err != nil {
+		return ""
+	}
+	defer resp2.Body.Close()
+	b2, err := io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
+	if err != nil {
+		return ""
+	}
+	var obj struct {
+		Lrc struct{ Lyric string `json:"lyric"` } `json:"lrc"`
+	}
+	if json.Unmarshal(b2, &obj) != nil {
+		return ""
+	}
+	text := strings.TrimSpace(obj.Lrc.Lyric)
+	// 去掉元信息行 [ar:...] [ti:...] [al:...] [by:...] [offset:...]
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "[ar:") || strings.HasPrefix(t, "[ti:") ||
+			strings.HasPrefix(t, "[al:") || strings.HasPrefix(t, "[by:") ||
+			strings.HasPrefix(t, "[offset:") {
+			continue
+		}
+		out = append(out, ln)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+// fetchLyricsFor 匹配到歌手/歌名后取歌词（多源兜底：lyrics.ovh → 网易云）
 func fetchLyricsFor(artist, title string) string {
 	if l := fetchLyrics(artist, title); l != "" {
 		return l
@@ -483,6 +579,10 @@ func fetchLyricsFor(artist, title string) string {
 		if l := fetchLyrics(short, title); l != "" {
 			return l
 		}
+	}
+	// 中文歌兜底：网易云（免密钥）
+	if l := fetchLyricsNetease(artist, title); l != "" {
+		return l
 	}
 	return ""
 }
