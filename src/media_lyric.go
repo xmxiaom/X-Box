@@ -11,7 +11,7 @@ package main
 //
 // 选优规则：歌名/歌手与歌词文件名匹配度 + 歌词本身质量（LRC 时间戳、行数、
 // 长度、是否像歌词）+ 来源权重。每个候选打分后取最高分，其余歌词文件
-// 改名为 .lrc.bak 保留（红线：绝不删除用户文件）。
+// 直接删除（用户明确要求每首歌只保留一个歌词；只删 .lrc/.txt，不碰歌曲）。
 //
 // 输出：与歌曲同目录、与歌曲同主名的 <歌名 - 歌手>.lrc（已有正确命名则保留）。
 
@@ -328,26 +328,19 @@ func lyricFinalName(songPath string) string {
 	return filepath.Join(filepath.Dir(songPath), base+".lrc")
 }
 
-// backupExcessLyrics 把除 keep 之外的歌词文件改名为 .lrc.bak（保留，不删除）
-func backupExcessLyrics(files []string, keep, songBase string) int {
+// removeExcessLyrics 删除除 keep 之外的多余歌词文件（每首歌只保留一个歌词）。
+// 只删除歌词文件（.lrc/.txt），不碰歌曲与任何其它文件。
+func removeExcessLyrics(files []string, keep, songBase string) int {
 	n := 0
 	for _, p := range files {
 		if keep != "" && strings.EqualFold(p, keep) {
 			continue
 		}
-		// 已是 .bak 的不重复处理
-		if strings.HasSuffix(strings.ToLower(p), ".bak") {
-			continue
+		ext := strings.ToLower(filepath.Ext(p))
+		if ext != ".lrc" && ext != ".txt" {
+			continue // 安全：只删歌词扩展名
 		}
-		dst := p + ".bak"
-		// 避免覆盖已有 .bak
-		for i := 2; ; i++ {
-			if _, err := os.Stat(dst); err != nil {
-				break
-			}
-			dst = fmt.Sprintf("%s.bak.%d", p, i)
-		}
-		if err := os.Rename(p, dst); err == nil {
+		if err := os.Remove(p); err == nil {
 			n++
 		}
 	}

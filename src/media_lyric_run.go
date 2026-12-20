@@ -108,7 +108,7 @@ func previewLyricTask(t MediaTask, limit int) (map[string]any, error) {
 		"items":   items,
 		"total":   len(files),
 		"changed": changed,
-		"note":    "歌词整理：从内嵌标签 / 已有歌词文件 / 联网匹配中，按歌名歌手匹配度与歌词质量为每首歌挑一个最合适的歌词；多余歌词改名为 .bak 保留，不删除。",
+		"note":    "歌词整理：从内嵌标签 / 已有歌词文件 / 联网匹配中，按歌名歌手匹配度与歌词质量为每首歌挑一个最合适的歌词；每首歌只保留一个歌词，多余歌词文件将被删除。",
 	}, nil
 }
 
@@ -173,7 +173,7 @@ func runLyricTask(t MediaTask) {
 			continue
 		}
 		written++
-		// 把「这首歌对应的旧歌词文件」里除最终文件外的都改名 .bak
+		// 把「这首歌对应的旧歌词文件」里除最终文件外的都删除（只删歌词扩展名）
 		songDir := filepath.Dir(p)
 		var related []string
 		for _, lf := range lyricFiles {
@@ -186,14 +186,14 @@ func runLyricTask(t MediaTask) {
 				related = append(related, lf)
 			}
 		}
-		// 最终文件本身若不是 .lrc（如原 .txt 被选中），也要把旧文件备份
+		// 最终文件本身若不是 .lrc，也要把旧歌词文件删除
 		keep := ""
 		for _, lf := range related {
 			if strings.EqualFold(lf, final) {
 				keep = lf
 			}
 		}
-		backed += backupExcessLyrics(related, keep, base)
+		backed += removeExcessLyrics(related, keep, base)
 		mediaLog(id, fmt.Sprintf("· %s：选用%s歌词（评分 %.0f%%）→ %s",
 			filepath.Base(p), map[string]string{"tag": "内嵌", "file": "文件", "online": "联网"}[best.Source],
 			best.Score*100, filepath.Base(final)))
@@ -201,7 +201,7 @@ func runLyricTask(t MediaTask) {
 		done++
 	}
 
-	summary := fmt.Sprintf("歌词整理完成：%d 首，写入 %d 个歌词，备份旧歌词 %d 个，跳过 %d，失败 %d，耗时 %s",
+	summary := fmt.Sprintf("歌词整理完成：%d 首，写入 %d 个歌词，删除多余歌词 %d 个，跳过 %d，失败 %d，耗时 %s",
 		done, written, backed, skipped, failed, lyricDuration(start))
 	mediaLog(id, summary)
 	finishMediaTask(id, start, failed == 0, summary)

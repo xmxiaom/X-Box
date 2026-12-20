@@ -1388,7 +1388,7 @@ function renderMediaPage(){
     : '原理：读音频标签（MP3/FLAC/M4A/WMA）并与文件名交叉印证，内置常用歌手/组合名表（含中英文双名，如「邓紫棋 G.E.M.」优先取中文名），配合目录内重复度判断歌手在哪一侧；纠正「歌名与歌手填成同一个值」「标题框是原始文件名」这类可判定的错位；联网匹配 MusicBrainz/iTunes 的结果会与内置歌手库核对，不一致时以本地歌手为准；按「歌名 - 歌手」重命名（模板可改），可选归档到「歌手/专辑」或去除子目录平铺回一层。只改文件名与标签，不删除文件。';
   const head = '<div class="proxy-hint">' + hint + '</div>' +
     '<div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:4px">' +
-      '<button class="btn btn-outline btn-sm" onclick="openMediaForm(null,\'lyric\')">+ 添加歌词整理任务</button>' +
+      '<button class="btn btn-primary btn-sm" onclick="openMediaForm(null,\'lyric\')">+ 添加歌词整理任务</button>' +
       '<button class="btn btn-primary btn-sm" onclick="openMediaForm(null)">+ 添加' + (isV ? '视频' : '音频') + '整理任务</button>' +
     '</div>';
 
@@ -1446,7 +1446,7 @@ function renderMediaPage(){
       '<div class="info"><div class="name">' + esc(t.name) + ' ' + badge + ' ' + tags.join(' ') + '</div>' +
         '<div class="desc mono" style="font-size:11.5px">' + esc(t.dir) + '</div>' +
         (!isV && !isL && t.template ? '<div class="desc" style="font-size:11px;color:var(--text3)">命名模板：' + esc(t.template) + '</div>' : '') +
-        (isL ? '<div class="desc" style="font-size:11px;color:var(--text3)">歌词与歌曲同主名同目录，多余歌词改名 .bak 保留</div>' : '') +
+        (isL ? '<div class="desc" style="font-size:11px;color:var(--text3)">歌词与歌曲同主名同目录，每首只保留一个歌词</div>' : '') +
         '<div class="desc" style="font-size:11.5px;color:var(--text3)">' + esc(when) + ' · ' + detail + '</div>' +
       '</div>' +
       '<div class="actions">' +
@@ -1494,7 +1494,7 @@ function openMediaForm(id, forceKind){
   const isL = kind === 'lyric';
   const optV = '<label class="field-check"><input type="checkbox" id="md-usemeta" ' + ((!t || t.useMeta) ? 'checked' : '') + '> 读取影片内嵌信息（标题/年份/分辨率，MKV/MP4）</label>';
   const optL = '<label class="field-check"><input type="checkbox" id="md-online" ' + ((!t || t.online) ? 'checked' : '') + '> 联网匹配歌词（本地歌词与内嵌歌词不足时，用歌词库按歌名歌手补全）</label>' +
-    '<div style="font-size:12px;color:var(--text3);line-height:1.6;margin-top:4px">每首歌只保留一个歌词文件，文件名与歌曲一致、放在同一目录，播放器可自动加载；多余歌词改名为 .bak 保留，不会删除。</div>';
+    '<div style="font-size:12px;color:var(--text3);line-height:1.6;margin-top:4px">每首歌只保留一个歌词文件，文件名与歌曲一致、放在同一目录，播放器可自动加载；多余歌词文件将被删除，歌曲文件不会动。</div>';
   const optA =
     '<label class="field-check"><input type="checkbox" id="md-fix" ' + ((!t || t.fix) ? 'checked' : '') + '> 字段纠错（歌名/歌手/专辑错位自动纠正，中英文歌手名统一为中文名）</label>' +
     '<label class="field-check"><input type="checkbox" id="md-online" ' + ((t && t.online) ? 'checked' : '') + '> 联网匹配元数据（MusicBrainz / iTunes，每首约 1 秒，结果与内置歌手库核对）</label>' +
