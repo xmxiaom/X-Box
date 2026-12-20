@@ -482,6 +482,10 @@ func previewMediaTask(t MediaTask, limit int) (map[string]any, error) {
 	}
 	// 在线匹配有 1 req/s 节流，预览时只对前若干条联网，避免用户等几分钟
 	onlineCap := 8
+	// 音频预览也建指纹提示，保证「预览看到的改名」与「实际整理」一致
+	if t.Kind == "audio" {
+		opts.FPHints = buildFingerprintHints(files, excludes, nil)
+	}
 	roles := detectRolesByDir(files, t.Template)
 	reserved := map[string]bool{}
 	items := []mediaPlanItem{}

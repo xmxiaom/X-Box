@@ -101,14 +101,20 @@ func planAudioRename(path string, opts mediaOptions, reserved map[string]bool) (
 		plan.RoleGuessed = true
 	}
 
-	// 1.5) 本地音频指纹提示：同一音频的其它副本有完整可信标签时，直接采用
-	// （不依赖网络，且是同一份音频数据，比在线匹配可靠）
-	if hint, ok := hintByAudio(opts.FPHints, path); ok {
-		if strings.TrimSpace(hint.Title) != "" && strings.TrimSpace(hint.Artist) != "" {
+	// 1.5) 本地音频指纹提示：同一音频的其它副本有完整可信标签时，直接采用。
+	// 安全护栏：仅当本文件标签缺失或明显不可信（歌名=文件名 / 歌名=歌手）时才采用，
+	// 本文件已有完整标签时绝不被覆盖——即使指纹误判也不会把好歌改成另一首。
+	if hint, ok := hintByAudio(opts.FPHints, path); ok &&
+		strings.TrimSpace(hint.Title) != "" && strings.TrimSpace(hint.Artist) != "" {
+		curT := strings.TrimSpace(corrected.Meta.Title)
+		curA := strings.TrimSpace(corrected.Meta.Artist)
+		needHint := curT == "" || curA == "" ||
+			similarity(curT, nameNoExt) > 0.92 || strings.EqualFold(curT, curA)
+		if needHint {
 			if hint.Title != corrected.Meta.Title {
 				corrected.Fixes = append(corrected.Fixes, mediaFix{
 					Field: "title", From: corrected.Meta.Title, To: hint.Title,
-					Why: "本地音频指纹相同，按另一份完整标签的副本纠正歌名",
+					Why: "本地音频指纹相同（同一份音频副本），补齐缺失/不可信的标签",
 				})
 			}
 			corrected.Meta.Title = hint.Title
