@@ -776,8 +776,8 @@ func (s *Server) handleMediaSave(w http.ResponseWriter, r *http.Request) {
 	t.Template = strings.TrimSpace(t.Template)
 	t.Exclude = strings.TrimSpace(t.Exclude)
 
-	if t.Kind != "video" && t.Kind != "audio" {
-		fail(w, 400, "类型必须是 video 或 audio")
+	if t.Kind != "video" && t.Kind != "audio" && t.Kind != "lyric" {
+		fail(w, 400, "类型必须是 video、audio 或 lyric")
 		return
 	}
 	dir, safe := safeDownloadDir(t.Dir)
@@ -793,6 +793,8 @@ func (s *Server) handleMediaSave(w http.ResponseWriter, r *http.Request) {
 		label := "视频"
 		if t.Kind == "audio" {
 			label = "音频"
+		} else if t.Kind == "lyric" {
+			label = "歌词"
 		}
 		t.Name = filepath.Base(t.Dir) + " · " + label
 	}
@@ -903,14 +905,17 @@ func (s *Server) handleMediaRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if dry {
-		res, err := previewMediaTask(task, 300)
-		if err != nil {
-			fail(w, 500, "扫描失败："+err.Error())
+	// 歌词整理：独立预览与执行器（与音频重命名/标签整理是两回事）
+	if task.Kind == "lyric" {
+		if dry {
+			res, err := previewLyricTask(task, 300)
+			if err != nil {
+				fail(w, 500, "扫描失败："+err.Error())
+				return
+			}
+			ok(w, res)
 			return
 		}
-		ok(w, res)
-		return
 	}
 
 	mediaStore.mu.Lock()
@@ -925,7 +930,11 @@ func (s *Server) handleMediaRun(w http.ResponseWriter, r *http.Request) {
 	mediaStore.busy[id] = true
 	mediaStore.mu.Unlock()
 
-	go runMediaTask(task)
+	if task.Kind == "lyric" {
+		go runLyricTask(task)
+	} else {
+		go runMediaTask(task)
+	}
 	ok(w, map[string]any{"started": id})
 }
 

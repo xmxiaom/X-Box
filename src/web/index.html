@@ -1380,15 +1380,20 @@ function renderMediaPage(){
   if(mediaTab === 'mdl'){ dlMusicRender(); return; }
   dlListKind = null;
   const isV = mediaTab === 'video';
-  const list = mediaCache.filter(t => t.kind === mediaTab);
-  document.getElementById('media-sub').textContent = '共 ' + list.length + ' 个' + (isV ? '视频' : '音频') + '任务';
+  // 音乐管理 tab 同时展示「音频整理」与「歌词整理」两类任务
+  const list = mediaCache.filter(t => mediaTab === 'audio' ? (t.kind === 'audio' || t.kind === 'lyric') : t.kind === mediaTab);
+  document.getElementById('media-sub').textContent = '共 ' + list.length + ' 个' + (isV ? '视频' : '音频/歌词') + '任务';
   const hint = isV
     ? '原理：读文件名、所在目录名与影片内嵌信息（MP4/MKV），按 Jellyfin/Plex 规范重命名——电影「片名 (年份) [分辨率] [来源]」，剧集「剧名 (年份) - S01E01 - 标题」。「剧名 (年份)/01.mp4」这类只有集数的文件会从目录名补全片名；示例文件自动跳过，预告/花絮归入 extras。只改文件名与位置，不删除文件，重名自动加序号不覆盖。'
     : '原理：读音频标签（MP3/FLAC/M4A/WMA）并与文件名交叉印证，内置常用歌手/组合名表（含中英文双名，如「邓紫棋 G.E.M.」优先取中文名），配合目录内重复度判断歌手在哪一侧；纠正「歌名与歌手填成同一个值」「标题框是原始文件名」这类可判定的错位；联网匹配 MusicBrainz/iTunes 的结果会与内置歌手库核对，不一致时以本地歌手为准；按「歌名 - 歌手」重命名（模板可改），可选归档到「歌手/专辑」或去除子目录平铺回一层。只改文件名与标签，不删除文件。';
   const head = '<div class="proxy-hint">' + hint + '</div>' +
-    '<div style="display:flex;justify-content:flex-end;margin-bottom:4px"><button class="btn btn-primary btn-sm" onclick="openMediaForm(null)">+ 添加' + (isV ? '视频' : '音频') + '整理任务</button></div>';
+    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:4px">' +
+      '<button class="btn btn-outline btn-sm" onclick="openMediaForm(null,\'lyric\')">+ 添加歌词整理任务</button>' +
+      '<button class="btn btn-primary btn-sm" onclick="openMediaForm(null)">+ 添加' + (isV ? '视频' : '音频') + '整理任务</button>' +
+    '</div>';
 
   const rows = list.map(t => {
+    const isL = t.kind === 'lyric';
     const st = mediaStates[t.id] || {};
     // 错误状态只挂 30 秒：运行结束后不论成败都不该长期显示「有错误」，
     // 到期后徽标收回中性态（明细里仍保留上次运行的失败数）
@@ -1411,7 +1416,7 @@ function renderMediaPage(){
         (st.current ? ' · ' + esc(st.current.slice(0, 40)) : '') + '</span>';
     }else if(st.lastAt){
       detail = '扫描 ' + (st.total || 0) + ' · 重命名 ' + (st.renamed || 0) +
-        (isV ? '' : (' · 写标签 ' + (st.tagged || 0))) +
+        (isL ? (' · 写入歌词 ' + (st.tagged || 0)) : (isV ? '' : (' · 写标签 ' + (st.tagged || 0)))) +
         ' · 跳过 ' + (st.skipped || 0) +
         (st.unsupported ? (' · 不支持写标签 ' + st.unsupported) : '') +
         ' · 失败 ' + (st.failed || 0) + ' · 耗时 ' + (st.duration || '—');
@@ -1421,6 +1426,7 @@ function renderMediaPage(){
     if(st.lastErr && errFresh) detail = '<span style="color:var(--danger)">' + esc(st.lastErr.slice(0, 100)) + '</span> · ' + detail;
 
     const tags = [];
+    if(isL) tags.push('<span class="badge badge-green"><span class="dot"></span>歌词整理</span>');
     if(t.recursive) tags.push('<span class="badge badge-blue"><span class="dot"></span>含子目录</span>');
     if(isV && t.useMeta) tags.push('<span class="badge badge-green"><span class="dot"></span>读内嵌信息</span>');
     if(!isV && t.fix) tags.push('<span class="badge badge-green"><span class="dot"></span>字段纠错</span>');
@@ -1433,20 +1439,23 @@ function renderMediaPage(){
     const idArg = '\'' + esc(t.id) + '\'';
     return '<div class="row">' +
       '<div class="icon" style="background:var(--primary-light);color:var(--primary)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
-        (isV ? '<rect x="2" y="5" width="14" height="14" rx="2"/><path d="M16 10l6-3v10l-6-3"/>' : '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>') +
+        (isV ? '<rect x="2" y="5" width="14" height="14" rx="2"/><path d="M16 10l6-3v10l-6-3"/>'
+          : (isL ? '<path d="M4 4h11l5 5v11H4z"/><path d="M8 12h8M8 16h8M14 4v5h5"/>'
+                 : '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>')) +
       '</svg></div>' +
       '<div class="info"><div class="name">' + esc(t.name) + ' ' + badge + ' ' + tags.join(' ') + '</div>' +
         '<div class="desc mono" style="font-size:11.5px">' + esc(t.dir) + '</div>' +
-        (!isV && t.template ? '<div class="desc" style="font-size:11px;color:var(--text3)">命名模板：' + esc(t.template) + '</div>' : '') +
+        (!isV && !isL && t.template ? '<div class="desc" style="font-size:11px;color:var(--text3)">命名模板：' + esc(t.template) + '</div>' : '') +
+        (isL ? '<div class="desc" style="font-size:11px;color:var(--text3)">歌词与歌曲同主名同目录，多余歌词改名 .bak 保留</div>' : '') +
         '<div class="desc" style="font-size:11.5px;color:var(--text3)">' + esc(when) + ' · ' + detail + '</div>' +
       '</div>' +
       '<div class="actions">' +
         (st.running
           ? '<button class="btn btn-text btn-sm" style="color:var(--danger)" onclick="mediaStop(' + idArg + ')">停止</button>'
-          : (isV ? ''
-            : '<button class="btn btn-text btn-sm" onclick="mediaPreview(' + idArg + ',true)">平铺</button>') +
+          :         (isV || isL ? ''
+          : '<button class="btn btn-text btn-sm" onclick="mediaPreview(' + idArg + ',true)">平铺</button>') +
             '<button class="btn btn-text btn-sm" onclick="mediaPreview(' + idArg + ')">预览</button>' +
-            '<button class="btn btn-text btn-sm" onclick="mediaRun(' + idArg + ')">整理</button>') +
+            '<button class="btn btn-text btn-sm" onclick="mediaRun(' + idArg + ')">' + (isL ? '整理歌词' : '整理') + '</button>') +
         '<button class="btn btn-text btn-sm" onclick="mediaShowLog(' + idArg + ')">日志</button>' +
         '<button class="btn btn-text btn-sm" onclick="openMediaForm(' + idArg + ')">编辑</button>' +
         '<button class="btn btn-text btn-sm" style="color:var(--danger)" onclick="mediaDelete(' + idArg + ')">删除</button>' +
@@ -1478,11 +1487,14 @@ function scheduleMediaErrExpiry(){
   }
 }
 
-function openMediaForm(id){
+function openMediaForm(id, forceKind){
   const t = id ? mediaCache.find(x => x.id === id) : null;
-  const kind = t ? t.kind : mediaTab;
+  const kind = t ? t.kind : (forceKind || mediaTab);
   const isV = kind === 'video';
+  const isL = kind === 'lyric';
   const optV = '<label class="field-check"><input type="checkbox" id="md-usemeta" ' + ((!t || t.useMeta) ? 'checked' : '') + '> 读取影片内嵌信息（标题/年份/分辨率，MKV/MP4）</label>';
+  const optL = '<label class="field-check"><input type="checkbox" id="md-online" ' + ((!t || t.online) ? 'checked' : '') + '> 联网匹配歌词（本地歌词与内嵌歌词不足时，用歌词库按歌名歌手补全）</label>' +
+    '<div style="font-size:12px;color:var(--text3);line-height:1.6;margin-top:4px">每首歌只保留一个歌词文件，文件名与歌曲一致、放在同一目录，播放器可自动加载；多余歌词改名为 .bak 保留，不会删除。</div>';
   const optA =
     '<label class="field-check"><input type="checkbox" id="md-fix" ' + ((!t || t.fix) ? 'checked' : '') + '> 字段纠错（歌名/歌手/专辑错位自动纠正，中英文歌手名统一为中文名）</label>' +
     '<label class="field-check"><input type="checkbox" id="md-online" ' + ((t && t.online) ? 'checked' : '') + '> 联网匹配元数据（MusicBrainz / iTunes，每首约 1 秒，结果与内置歌手库核对）</label>' +
@@ -1494,29 +1506,29 @@ function openMediaForm(id){
       '<div style="display:flex;gap:8px"><input type="text" id="md-dir" value="' + esc(t ? t.dir : '') + '" placeholder="/vol1/1000/media" style="flex:1;min-width:0">' +
       '<button class="btn btn-outline btn-sm" style="flex:0 0 auto" onclick="openDirPicker(function(p){document.getElementById(\'md-dir\').value=p})">选择</button></div></div>' +
     '<label class="field-check"><input type="checkbox" id="md-recursive" ' + ((!t || t.recursive) ? 'checked' : '') + '> 包含子目录</label>' +
-    (isV ? optV : optA) +
-    (!isV ? '<label class="field-check"><input type="checkbox" id="md-flatten" ' + ((t && t.flatten) ? 'checked' : '') + '> 去除子目录（把子文件夹里的音乐全部平铺到任务目录，归档生成的「歌手/专辑」空目录会自动清理；与自动归档二选一）</label>' : '') +
-    '<label class="field-check"><input type="checkbox" id="md-organize" ' + ((t && t.organize && !t.flatten) ? 'checked' : '') + '> ' + (isV ? '自动归档：剧集建「剧名 (年份)/Season 01」目录，电影归入「电影」，预告/花絮归入「extras」' : '归档到「歌手/专辑」目录') + '</label>' +
+    (isV ? optV : (isL ? optL : optA)) +
+    (!isV && !isL ? '<label class="field-check"><input type="checkbox" id="md-flatten" ' + ((t && t.flatten) ? 'checked' : '') + '> 去除子目录（把子文件夹里的音乐全部平铺到任务目录，归档生成的「歌手/专辑」空目录会自动清理；与自动归档二选一）</label>' : '') +
+    (!isL ? '<label class="field-check"><input type="checkbox" id="md-organize" ' + ((t && t.organize && !t.flatten) ? 'checked' : '') + '> ' + (isV ? '自动归档：剧集建「剧名 (年份)/Season 01」目录，电影归入「电影」，预告/花絮归入「extras」' : '归档到「歌手/专辑」目录') + '</label>' : '') +
     '<div class="form-row"><label>排除规则<span style="color:var(--muted);font-weight:normal">（逗号分隔，如 Sample,*.tmp）</span></label><input type="text" id="md-exclude" value="' + esc(t ? t.exclude : '') + '" placeholder="Sample,*.tmp"></div>' +
     '<div style="font-size:12px;color:var(--text3);margin-top:6px">整理前建议先点「预览」看清改名结果；执行时只改名/移动/写标签，不会删除任何文件。</div>';
-  confirmDialog(id ? '编辑整理任务' : ('添加' + (isV ? '视频' : '音频') + '整理任务'), body, async ()=>{
+  confirmDialog(id ? '编辑整理任务' : ('添加' + (isV ? '视频' : (isL ? '歌词' : '音频')) + '整理任务'), body, async ()=>{
     const gv = (eid)=>{ const el = document.getElementById(eid); return el ? el.value : ''; };
     const gc = (eid)=>{ const el = document.getElementById(eid); return el ? !!el.checked : false; };
     // 去除子目录与自动归档互斥：勾了平铺就以平铺为准，并强制递归
-    const flatten = isV ? false : gc('md-flatten');
+    const flatten = (isV || isL) ? false : gc('md-flatten');
     const payload = {
       id: id || '', kind: kind,
       name: gv('md-name').trim(),
       dir: gv('md-dir').trim(),
       recursive: gc('md-recursive') || flatten,
-      organize: flatten ? false : gc('md-organize'),
+      organize: (flatten || isL) ? false : gc('md-organize'),
       flatten: flatten,
       exclude: gv('md-exclude').trim(),
       useMeta: isV ? gc('md-usemeta') : false,
-      fix: isV ? false : gc('md-fix'),
+      fix: (isV || isL) ? false : gc('md-fix'),
       online: isV ? false : gc('md-online'),
-      writeTag: isV ? false : gc('md-writetag'),
-      template: isV ? '' : gv('md-template').trim(),
+      writeTag: (isV || isL) ? false : gc('md-writetag'),
+      template: (isV || isL) ? '' : gv('md-template').trim(),
       enabled: true,
     };
     if(!payload.dir){ toast('请选择要整理的目录','err'); return; }
