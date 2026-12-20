@@ -42,12 +42,12 @@ type lyricPlanItem struct {
 	Path      string `json:"path"`
 	Title     string `json:"title,omitempty"`
 	Artist    string `json:"artist,omitempty"`
-	Chosen    string `json:"chosen,omitempty"`    // 选中的来源描述
+	Chosen    string `json:"chosen"`              // 选中的来源（tag/file/online），空串=未找到
 	ChosenLRC string `json:"chosenLrc,omitempty"` // 最终歌词文件路径
-	Candidates int   `json:"candidates,omitempty"`
-	Score     float64 `json:"score,omitempty"`
-	Skipped   int    `json:"skipped,omitempty"`   // 被改名保留的旧歌词数
-	Changed   bool   `json:"changed,omitempty"`
+	Candidates int   `json:"candidates"`
+	Score     float64 `json:"score"`
+	NeedWrite bool   `json:"needWrite"`           // 是否需要写入歌词文件（已存在同名歌词且内容一致时为 false）
+	Removed   int    `json:"removed"`             // 将删除的多余歌词数
 	Err       string `json:"err,omitempty"`
 }
 

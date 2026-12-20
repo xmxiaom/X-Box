@@ -1541,6 +1541,8 @@ async function mediaPreview(id, flat){
   toast('正在生成整理计划…');
   try{
     const j = await api('/api/media/run?id=' + encodeURIComponent(id) + '&dry=1' + (flat ? '&flat=1' : ''), {method:'POST', timeoutMs:180000});
+    const task = mediaCache.find(x => x.id === id);
+    if(task && task.kind === 'lyric'){ return lyricPreviewDialog(id, j); }
     const items = j.items || [];
     if(!items.length){ toast('没有需要整理的文件','ok'); return; }
     let html = '<div style="font-size:12.5px;color:var(--text2);line-height:1.7">扫描 <b>' + (j.total||0) + '</b> 个文件，<b>' + (j.changed||0) + '</b> 个将重命名' +
@@ -1579,6 +1581,36 @@ async function mediaPreview(id, flat){
     if(j.truncated) html += '<div style="font-size:12px;color:var(--text3);margin-top:8px">列表仅显示前 ' + items.length + ' 条，实际将处理 ' + (j.changed||0) + ' 个文件。</div>';
     confirmDialog(flat ? '平铺预览' : '整理预览', html, ()=>mediaRun(id, flat), flat ? '确认平铺' : '确认整理');
   }catch(e){ toast(e.message,'err'); }
+}
+
+// 歌词整理专用预览：显示每首歌选中的歌词来源、评分与最终文件名
+function lyricPreviewDialog(id, j){
+  const items = j.items || [];
+  const chosen = items.filter(it => it.chosen).length;
+  let html = '<div style="font-size:12.5px;color:var(--text2);line-height:1.7">扫描 <b>' + (j.total||0) + '</b> 首歌，' +
+    '<b>' + chosen + '</b> 首找到合适歌词，<b>' + (j.write || items.filter(it => it.needWrite).length) + '</b> 首将写入歌词文件。</div>';
+  if(j.note) html += '<div style="font-size:12px;color:var(--warning);line-height:1.6;margin-top:4px">' + esc(j.note) + '</div>';
+  if(!items.length){
+    html += '<div class="empty" style="margin-top:10px">没有扫描到歌曲文件</div>';
+  }else{
+    html += '<div class="mplan">' + items.map(it => {
+      const src = {tag:'内嵌标签', file:'歌词文件', online:'联网匹配'}[it.chosen] || '未找到';
+      const badge = it.chosen
+        ? '<span class="badge badge-green" style="font-size:10px">' + esc(src) + '</span>'
+        : '<span class="badge badge-gray" style="font-size:10px">无歌词</span>';
+      const lrc = it.chosen && it.chosenLrc ? '<div class="new">→ ' + esc(it.chosenLrc.split('/').pop()) + '</div>' : '';
+      const detail = it.chosen
+        ? '<div class="fx" style="color:var(--text3)">候选 ' + (it.candidates||0) + ' 个 · 评分 ' + Math.round((it.score||0)*100) + '%' +
+          (it.title ? ' · 歌名 ' + esc(it.title) : '') + (it.artist ? ' · 歌手 ' + esc(it.artist) : '') +
+          (it.needWrite ? ' · 将写入' : ' · 歌词已就绪') +
+          (it.removed ? (' · 将删除多余歌词 ' + it.removed + ' 个') : '') + '</div>'
+        : '<div class="fx" style="color:var(--text3)">没有匹配的歌词，将跳过这首歌</div>';
+      return '<div class="it"><div class="old" style="display:flex;justify-content:space-between;align-items:center">' +
+        '<span>' + esc(it.song) + '</span>' + badge + '</div>' + lrc + detail + '</div>';
+    }).join('') + '</div>';
+  }
+  if(j.truncated) html += '<div style="font-size:12px;color:var(--text3);margin-top:8px">列表仅显示前 ' + items.length + ' 条，实际处理 ' + (j.total||0) + ' 首。</div>';
+  confirmDialog('歌词整理预览', html, ()=>mediaRun(id), '确认整理');
 }
 
 async function mediaRun(id, flat){

@@ -72,6 +72,17 @@ func lyricCollectForSong(songPath string, allLyricFiles []string, online bool) [
 	return cands
 }
 
+// countNeedWrite 统计预览里需要写入歌词的歌曲数
+func countNeedWrite(items []lyricPlanItem) int {
+	n := 0
+	for _, it := range items {
+		if it.NeedWrite {
+			n++
+		}
+	}
+	return n
+}
+
 // previewLyricTask 生成歌词整理预览（dry run，不动文件）
 func previewLyricTask(t MediaTask, limit int) (map[string]any, error) {
 	files, err := collectMediaFiles(t.Dir, "audio", t.Recursive, parseMediaExcludes(t.Exclude), nil)
@@ -97,9 +108,24 @@ func previewLyricTask(t MediaTask, limit int) (map[string]any, error) {
 			it.Chosen = best.Source
 			it.Score = best.Score
 			it.ChosenLRC = lyricFinalName(p)
-			if _, err := os.Stat(it.ChosenLRC); err != nil {
-				it.Changed = true
-				changed++
+			// 目标歌词已存在时也算「已就绪」，预览里应如实展示选中结果而不是报 0
+			it.NeedWrite = true
+			if b, err := os.ReadFile(it.ChosenLRC); err == nil && strings.TrimSpace(string(b)) == strings.TrimSpace(best.Text) {
+				it.NeedWrite = false // 内容已一致，无需重写
+			}
+			changed++
+			// 计算将删除的多余歌词数
+			for _, lf := range lyricFiles {
+				if !strings.EqualFold(filepath.Dir(lf), filepath.Dir(p)) {
+					continue
+				}
+				if strings.EqualFold(lf, it.ChosenLRC) {
+					continue
+				}
+				lb, nb := lyricNormalize(lyricBaseName(lf)), lyricNormalize(lyricBaseName(p))
+				if lb == nb || strings.Contains(lb, nb) || strings.Contains(nb, lb) {
+					it.Removed++
+				}
 			}
 		}
 		items = append(items, it)
@@ -107,7 +133,8 @@ func previewLyricTask(t MediaTask, limit int) (map[string]any, error) {
 	return map[string]any{
 		"items":   items,
 		"total":   len(files),
-		"changed": changed,
+		"changed": changed, // 找到合适歌词的歌曲数（前端按歌词语义展示）
+		"write":   countNeedWrite(items),
 		"note":    "歌词整理：从内嵌标签 / 已有歌词文件 / 联网匹配中，按歌名歌手匹配度与歌词质量为每首歌挑一个最合适的歌词；每首歌只保留一个歌词，多余歌词文件将被删除。",
 	}, nil
 }
