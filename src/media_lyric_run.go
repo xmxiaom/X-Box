@@ -62,7 +62,8 @@ func lyricCollectForSong(songPath string, allLyricFiles []string, online bool) [
 			at = artist
 		}
 		if strings.TrimSpace(ti) != "" && strings.TrimSpace(at) != "" {
-			if text := fetchLyricsFor(at, ti); strings.TrimSpace(text) != "" {
+			// 带上本地时长：同名不同曲（翻唱/同名歌）靠时长把关，避免配错歌词
+			if text := fetchLyricsForDur(at, ti, meta.Duration); strings.TrimSpace(text) != "" {
 				c := lyricCandidate{Text: strings.TrimSpace(text), Source: "online"}
 				scoreCandidate(&c, ti, at)
 				cands = append(cands, c)

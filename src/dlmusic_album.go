@@ -652,9 +652,9 @@ func dlMusPickAlbumTrack(ctx context.Context, s DlAlbumSong, albumArtist string)
 
 	// 并发探测每个候选的可达性与速度
 	type probeRes struct {
-		d      time.Duration
-		total  int64
-		ok     bool
+		d       time.Duration
+		total   int64
+		ok      bool
 		quality int
 	}
 	results := make([]probeRes, len(uniq))
@@ -682,11 +682,12 @@ func dlMusPickAlbumTrack(ctx context.Context, s DlAlbumSong, albumArtist string)
 			if !ok {
 				return
 			}
-			quality := c.quality
-			if est := dlAlbumEstQuality(total, s.DurMS); est > 0 {
-				quality = est
+			// 实测码率必须像正常音频，否则是占位/试听片段（酷我对付费曲返回固定假文件）
+			good, q := dlAlbumAudioOK(total, s.DurMS)
+			if !good {
+				return
 			}
-			results[i] = probeRes{d: d, total: total, ok: true, quality: quality}
+			results[i] = probeRes{d: d, total: total, ok: true, quality: q}
 		}(i)
 	}
 	pwg.Wait()
@@ -718,26 +719,14 @@ func dlMusPickAlbumTrack(ctx context.Context, s DlAlbumSong, albumArtist string)
 	return dlAlbumPick{req: req, source: c.source, quality: results[bestIdx].quality, latency: results[bestIdx].d}, true
 }
 
-// dlAlbumBTFallback 直链源全部失败时用 BT 磁力兜底（TPB 音频 / Nyaa）
+// dlAlbumBTFallback 直链源全部失败时用 BT 磁力兜底（TPB 音频 / Nyaa）。
+//
+// 重要（v1.3.141）：BT 种子常是整张专辑/合集，下下来会往音乐目录灌进几十上百个
+// 文件（实测一个 35 首原声带的兜底任务落盘 283 个文件，含 0 字节残留），
+// 严重污染用户的音乐库。因此专辑整盘下载**不再自动转 BT**，
+// 找不到可用直链就如实记为「未找到来源」，让用户在列表里自己决定。
+// 返回值恒为 false（保留函数便于单测与将来按需恢复）。
 func dlAlbumBTFallback(ctx context.Context, cfg DlConfig, s DlAlbumSong, artist string) bool {
-	q := strings.TrimSpace(s.Name + " " + artist)
-	items := dlMusicBTSearch(ctx, q)
-	if len(items) == 0 && !strings.EqualFold(dlAlbumBaseTitle(s.Name), s.Name) {
-		items = dlMusicBTSearch(ctx, dlAlbumBaseTitle(s.Name)+" "+artist)
-	}
-	dir := dlMusMusicDir(cfg)
-	for i, it := range items {
-		if i >= 2 {
-			break
-		}
-		if strings.TrimSpace(it.Magnet) == "" {
-			continue
-		}
-		title := strings.TrimSpace(s.Name + " - " + artist)
-		if _, _, err := dlStartBTDedup(it.Magnet, dir, title); err == nil {
-			return true
-		}
-	}
 	return false
 }
 
@@ -745,6 +734,10 @@ func dlAlbumBTFallback(ctx context.Context, cfg DlConfig, s DlAlbumSong, artist 
 const dlAlbumWorkers = 4
 
 // dlMusAlbumDownload 为整张专辑逐首选源并创建下载任务（后台队列执行）。
+//
+// v1.3.141：先走「专辑维度」主路径——按专辑名在酷我找到同一张专辑，取其权威曲目表
+// （rid + 时长），逐首取直链。这样专辑同名曲、冷门曲、带符号曲名都能拿到，
+// 不再受「按歌名搜索搜不到」影响；专辑维度对不上的曲目再回退到多源逐首搜索。
 func dlMusAlbumDownload(ctx context.Context, cfg DlConfig, albumID int64, albumName, artist string) (map[string]any, error) {
 	detailName, detailArtist, _, songs, err := dlMusAlbumDetail(ctx, albumID)
 	if err != nil {
@@ -760,17 +753,27 @@ func dlMusAlbumDownload(ctx context.Context, cfg DlConfig, albumID int64, albumN
 	if len(songs) > maxTracks {
 		songs = songs[:maxTracks]
 	}
+	// 主路径：专辑维度取源（对齐到 songs 下标，缺失为 Rid==""）
+	albumTracks := dlAlbumKwTracks(ctx, albumName, artist, songs)
+	albumHits := 0
+	for _, t := range albumTracks {
+		if t.Rid != "" {
+			albumHits++
+		}
+	}
+
 	var mu sync.Mutex
-	added, dup, skipped, failed, btAdded := 0, 0, 0, 0, 0
+	added, dup, skipped, failed, btAdded, albumAdded := 0, 0, 0, 0, 0, 0
 	var errs []string
-	jobs := make(chan DlAlbumSong)
+	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for w := 0; w < dlAlbumWorkers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for s := range jobs {
-				pick, ok := dlMusPickAlbumTrack(ctx, s, artist)
+			for i := range jobs {
+				s := songs[i]
+				pick, ok := dlAlbumTrackPick(ctx, s, artist, albumTracks, i, albumName)
 				if !ok {
 					// 直链源都不可用 → 自动找 BT 磁力兜底
 					if dlAlbumBTFallback(ctx, cfg, s, artist) {
@@ -780,6 +783,9 @@ func dlMusAlbumDownload(ctx context.Context, cfg DlConfig, albumID int64, albumN
 					} else {
 						mu.Lock()
 						skipped++
+						if len(errs) < 8 {
+							errs = append(errs, s.Name+"：未找到可用来源")
+						}
 						mu.Unlock()
 					}
 					continue
@@ -789,24 +795,30 @@ func dlMusAlbumDownload(ctx context.Context, cfg DlConfig, albumID int64, albumN
 				switch {
 				case serr != nil:
 					failed++
-					if len(errs) < 5 {
+					if len(errs) < 8 {
 						errs = append(errs, s.Name+"："+serr.Error())
 					}
 				case isDup:
 					dup++
 				default:
 					added++
+					if pick.source == "kuwo-album" {
+						albumAdded++
+					}
 				}
 				mu.Unlock()
 			}
 		}()
 	}
-	for _, s := range songs {
-		jobs <- s
+	for i := range songs {
+		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
 	msg := fmt.Sprintf("专辑《%s》共 %d 首：新建 %d 首，已存在 %d 首", albumName, len(songs), added, dup)
+	if albumHits > 0 {
+		msg += fmt.Sprintf("（其中 %d 首按专辑曲目直取）", albumHits)
+	}
 	if btAdded > 0 {
 		msg += fmt.Sprintf("，%d 首转 BT 磁力下载", btAdded)
 	}
@@ -820,9 +832,71 @@ func dlMusAlbumDownload(ctx context.Context, cfg DlConfig, albumID int64, albumN
 		"album": map[string]any{"id": albumID, "name": albumName, "artist": artist},
 		"total": len(songs), "added": added, "dup": dup, "bt": btAdded,
 		"skipped": skipped, "failed": failed, "msg": msg,
+		"albumTracks": albumHits, "albumAdded": albumAdded,
 	}
 	if len(errs) > 0 {
 		res["errors"] = errs
 	}
 	return res, nil
+}
+
+// dlAlbumTrackPick 为一首专辑曲目选源。
+// 顺序（v1.3.141）：
+//  1. 专辑维度已对齐到酷我曲目 → 先用该曲目的**歌名+时长**去煎饼搜聚合源取真实直链
+//     （QQ/酷我/酷狗 CDN，实测 320k 真文件），避免酷我对付费专辑返回占位假文件；
+//  2. 酷我 antiserver 直链（仅在实测码率合理时才用）；
+//  3. 多源逐首搜索兜底。
+func dlAlbumTrackPick(ctx context.Context, s DlAlbumSong, artist string, albumTracks []dlKwAlbumTrack, i int, albumName string) (dlAlbumPick, bool) {
+	ar := strings.TrimSpace(s.Artist)
+	if ar == "" {
+		ar = strings.TrimSpace(artist)
+	}
+	base := dlAlbumBaseTitle(s.Name)
+	// 专辑维度对齐到了曲目：先按该曲目（歌名/时长更权威）走聚合源
+	if i < len(albumTracks) && albumTracks[i].Rid != "" {
+		aligned := s
+		if n := strings.TrimSpace(albumTracks[i].Name); n != "" {
+			aligned.Name = n
+		}
+		if d := albumTracks[i].DurMS; d > 0 {
+			aligned.DurMS = d
+		}
+		aal := strings.TrimSpace(albumTracks[i].Artist)
+		if aal == "" {
+			aal = ar
+		}
+		if ok, link, q, _ := dlAlbumJbsouProbeAlbum(ctx, aligned, dlAlbumBaseTitle(aligned.Name), aal, albumName); ok {
+			return dlAlbumPick{
+				req: dlMusReq{
+					Source: "direct", URL: link,
+					Kw:   DlKwItem{Rid: albumTracks[i].Rid, Name: s.Name, Artist: aal},
+					Name: s.Name, Artist: aal,
+				},
+				source: "album-jbsou", quality: q,
+			}, true
+		}
+		// 聚合源没有 → 该曲目的酷我直链（码率校验拦占位文件）
+		if ok, link, q := dlAlbumKwProbe(ctx, albumTracks[i], s.DurMS); ok {
+			return dlAlbumPick{
+				req: dlMusReq{
+					Source: "direct", URL: link,
+					Kw:   DlKwItem{Rid: albumTracks[i].Rid, Name: s.Name, Artist: aal},
+					Name: s.Name, Artist: aal,
+				},
+				source: "kuwo-album", quality: q,
+			}, true
+		}
+	}
+	// 聚合源（不依赖酷我曲目表，带专辑名提高同名曲命中率）
+	if ok, link, q, _ := dlAlbumJbsouProbeAlbum(ctx, s, base, ar, albumName); ok {
+		return dlAlbumPick{
+			req: dlMusReq{
+				Source: "direct", URL: link,
+				Kw:   DlKwItem{Name: s.Name, Artist: ar},
+				Name: s.Name, Artist: ar,
+			},
+			source: "album-jbsou", quality: q,
+		}, true
+	}
+	return dlMusPickAlbumTrack(ctx, s, artist)
 }

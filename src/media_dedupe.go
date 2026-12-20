@@ -27,6 +27,20 @@ func audioFormatRank(p string) int {
 	return 1
 }
 
+// dedupeDurSame 两段时长是否属于同一首歌（同曲不同音质副本时长几乎一致）。
+// 阈值 2 秒：同曲转码/裁掉首尾静音差异通常在 1 秒内；不同歌几乎不会撞在 2 秒内。
+// 任一方时长未知（<=0）一律返回 false —— 不确定就不合并，宁可漏删也不误删。
+func dedupeDurSame(a, b float64) bool {
+	if a <= 0 || b <= 0 {
+		return false
+	}
+	d := a - b
+	if d < 0 {
+		d = -d
+	}
+	return d <= 2.0
+}
+
 // audioMetaUsableForDedupe 标签是否可信到可以拿来判定「同一首歌」
 func audioMetaUsableForDedupe(title, artist string) (string, bool) {
 	t, a := strings.TrimSpace(title), strings.TrimSpace(artist)
@@ -82,10 +96,13 @@ func dedupeAudioFiles(files []string, dry bool) (kept []string, removed []string
 		rank    int
 		trusted bool
 		hasFP   bool
+		dur     float64 // 音频真实时长（秒），0 表示读不到
+		title   string
+		artist  string
 	}
 	infos := make([]info, n)
 	byFP := map[string]int{}
-	byMeta := map[string]int{}
+	byMeta := map[string][]int{}
 	for i, p := range files {
 		fi, _ := os.Stat(p)
 		var sz int64
@@ -93,14 +110,11 @@ func dedupeAudioFiles(files []string, dry bool) (kept []string, removed []string
 			sz = fi.Size()
 		}
 		meta, _ := ReadMediaMeta(p)
-		infos[i] = info{size: sz, rank: audioFormatRank(p)}
+		infos[i] = info{size: sz, rank: audioFormatRank(p), dur: meta.Duration}
+		infos[i].title, infos[i].artist = meta.Title, meta.Artist
 		if key, ok := audioMetaUsableForDedupe(meta.Title, meta.Artist); ok {
 			infos[i].trusted = true
-			if prev, exists := byMeta[key]; exists {
-				union(prev, i)
-			} else {
-				byMeta[key] = i
-			}
+			byMeta[key] = append(byMeta[key], i)
 		}
 		if fp, ok := fingerprintOf(p); ok {
 			if dg := audioFingerprintDigest(fp); dg != "" {
@@ -110,6 +124,27 @@ func dedupeAudioFiles(files []string, dry bool) (kept []string, removed []string
 				} else {
 					byFP[dg] = i
 				}
+			}
+		}
+	}
+	// 同歌名+歌手：**必须再过一道时长校验**才并组。
+	//
+	// 教训（v1.3.141）：原实现只比「歌名|歌手」就直接并组删除。一旦标签错乱
+	// （例如整目录被错误改写成同一首歌名，或下载了同名不同曲），会把**不同的歌**
+	// 当成重复删掉，且不可恢复。音频时长是曲目身份最可靠的本地证据：
+	// 同一首歌的不同音质/格式副本时长几乎一致（≤2s），不同歌极少撞车。
+	// 任一方读不到时长时按「不确定」处理，不并组（宁可漏删，绝不误删）。
+	for _, idxs := range byMeta {
+		if len(idxs) < 2 {
+			continue
+		}
+		for a := 0; a < len(idxs); a++ {
+			for b := a + 1; b < len(idxs); b++ {
+				i, j := idxs[a], idxs[b]
+				if !dedupeDurSame(infos[i].dur, infos[j].dur) {
+					continue // 时长不一致 → 不是同一首歌，绝不合并
+				}
+				union(i, j)
 			}
 		}
 	}

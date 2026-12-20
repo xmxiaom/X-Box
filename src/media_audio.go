@@ -132,7 +132,7 @@ func planAudioRename(path string, opts mediaOptions, reserved map[string]bool) (
 		if localDur <= 0 {
 			localDur = corrected.Meta.Duration
 		}
-		if online := matchMusicOnline(corrected.Meta.Title, corrected.Meta.Artist, corrected.Meta.Album); online.OK {
+		if online := matchMusicOnlineDur(corrected.Meta.Title, corrected.Meta.Artist, corrected.Meta.Album, localDur); online.OK {
 			// 时长消歧（严谨）：在线歌名与本地时长明显不符时，只有在同歌手曲目里
 			// 找到唯一且高度吻合的曲目才纠正歌名；否则保留原歌名，绝不采用可疑结果。
 			if localDur > 0 && online.Meta.Duration > 0 && !durationClose(localDur, online.Meta.Duration) {

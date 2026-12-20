@@ -735,7 +735,8 @@ func (s *Server) handleDlMusicAlbum(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := loadDlConfig()
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	// 整张专辑要逐首选源+探测（专辑曲目多时远超 90s，v1.3.141 起放宽到 5 分钟）
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
 	res, err := dlMusAlbumDownload(ctx, cfg, in.AlbumID, strings.TrimSpace(in.AlbumName), strings.TrimSpace(in.Artist))
 	if err != nil {

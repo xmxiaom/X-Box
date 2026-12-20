@@ -390,6 +390,16 @@ type onlineMatchResult struct {
 // matchMusicOnline 在线匹配歌曲元数据
 // 顺序：MusicBrainz（权威）→ iTunes（兜底 + 封面）
 func matchMusicOnline(title, artist, album string) onlineMatchResult {
+	return matchMusicOnlineDur(title, artist, album, 0)
+}
+
+// matchMusicOnlineDur 带本地时长（秒）的版本，用于排除同名不同曲。
+//
+// v1.3.141 修复：原实现 iTunes 分支直接取 Results[0]，既不校验歌名也不校验歌手。
+// iTunes 搜索「歌名 歌手」会返回一堆相关但不相同的曲目（翻唱、同名、歌手精选集），
+// 取第一条常把别的歌的专辑/年份/时长写进标签，甚至触发后续错误改名。
+// 现在必须过「歌名像 + 歌手像 +（有时长时）时长吻合」三道关，全不满足则视为未匹配。
+func matchMusicOnlineDur(title, artist, album string, localDur float64) onlineMatchResult {
 	var res onlineMatchResult
 	if title == "" {
 		res.Err = "缺少歌名，无法在线匹配"
@@ -400,8 +410,8 @@ func matchMusicOnline(title, artist, album string) onlineMatchResult {
 	if cands, err := mbSearchRecording(title, artist, 5); err == nil && len(cands) > 0 {
 		best := pickBestRecording(cands, title, artist)
 		m := mbMetaFromRecording(best)
-		// 专辑名冲突时以在线为准
-		if m.Title != "" {
+		// 歌手/歌名不匹配的结果不采用（pickBestRecording 只按分数排序，可能选到别的歌）
+		if m.Title != "" && onlineMetaTrustworthy(m.Title, m.Artist, title, artist, m.Duration, localDur) {
 			res.Meta = m
 			res.Source = "musicbrainz"
 			res.OK = true
@@ -417,35 +427,47 @@ func matchMusicOnline(title, artist, album string) onlineMatchResult {
 
 	// 2) iTunes 兜底（补封面/时长/专辑，或 MB 无结果时整体使用）
 	if it, err := itunesSearch(title, artist, 5); err == nil && it.ResultCount > 0 {
-		r := it.Results[0]
-		m := itunesMetaFromResult(r)
-		if !res.OK {
-			res.Meta = m
-			res.Source = "itunes"
-			res.OK = true
-		} else {
-			// 补充缺失项
-			if res.Meta.Album == "" {
-				res.Meta.Album = m.Album
+		// 逐条挑第一个通过校验的，而不是盲目取 Results[0]
+		var r *itunesTrack
+		for i := range it.Results {
+			cand := it.Results[i]
+			if !onlineMetaTrustworthy(cand.TrackName, cand.ArtistName, title, artist,
+				float64(cand.TrackTimeMillis)/1000.0, localDur) {
+				continue
 			}
-			if res.Meta.Year == 0 {
-				res.Meta.Year = m.Year
-			}
-			if res.Meta.Duration <= 0 {
-				res.Meta.Duration = m.Duration
-			}
-			if res.Meta.Track == 0 {
-				res.Meta.Track = m.Track
-			}
-			if res.Meta.TrackTotal == 0 {
-				res.Meta.TrackTotal = m.TrackTotal
-			}
-			if res.Meta.Genre == "" {
-				res.Meta.Genre = m.Genre
-			}
+			r = &it.Results[i]
+			break
 		}
-		if res.Cover == nil && r.ArtworkUrl100 != "" {
-			res.Cover = downloadImage(itunesCoverURL(r.ArtworkUrl100))
+		if r != nil {
+			m := itunesMetaFromResult(*r)
+			if !res.OK {
+				res.Meta = m
+				res.Source = "itunes"
+				res.OK = true
+			} else {
+				// 补充缺失项
+				if res.Meta.Album == "" {
+					res.Meta.Album = m.Album
+				}
+				if res.Meta.Year == 0 {
+					res.Meta.Year = m.Year
+				}
+				if res.Meta.Duration <= 0 {
+					res.Meta.Duration = m.Duration
+				}
+				if res.Meta.Track == 0 {
+					res.Meta.Track = m.Track
+				}
+				if res.Meta.TrackTotal == 0 {
+					res.Meta.TrackTotal = m.TrackTotal
+				}
+				if res.Meta.Genre == "" {
+					res.Meta.Genre = m.Genre
+				}
+			}
+			if res.Cover == nil && r.ArtworkUrl100 != "" {
+				res.Cover = downloadImage(itunesCoverURL(r.ArtworkUrl100))
+			}
 		}
 	}
 
@@ -453,6 +475,31 @@ func matchMusicOnline(title, artist, album string) onlineMatchResult {
 		res.Err = "在线元数据库未找到匹配"
 	}
 	return res
+}
+
+// onlineMetaTrustworthy 在线候选是否可信到可以写进本地标签。
+// 三道关（任一不过即拒绝）：
+//  1. 歌名相似度 ≥0.7（在线歌名与本地歌名必须基本一致）；
+//  2. 本地有歌手信息时，歌手相似度 ≥0.5（防止同名不同人的翻唱）；
+//  3. 双方时长都已知时，必须落在 durationClose 容差内（同名不同曲的最终防线）。
+//
+// 全部满足才算「同一首」，避免把别的歌的专辑/年份/时长/封面写进来。
+func onlineMetaTrustworthy(candTitle, candArtist, wantTitle, wantArtist string, candDur, localDur float64) bool {
+	if strings.TrimSpace(candTitle) == "" {
+		return false
+	}
+	if similarity(strings.ToLower(candTitle), strings.ToLower(wantTitle)) < 0.7 {
+		return false
+	}
+	if strings.TrimSpace(wantArtist) != "" && strings.TrimSpace(candArtist) != "" {
+		if similarity(strings.ToLower(candArtist), strings.ToLower(wantArtist)) < 0.5 {
+			return false
+		}
+	}
+	if localDur > 0 && candDur > 0 && !durationClose(localDur, candDur) {
+		return false
+	}
+	return true
 }
 
 // pickBestRecording 从候选中挑最匹配的
@@ -474,7 +521,16 @@ func pickBestRecording(cands []mbRecording, title, artist string) mbRecording {
 
 // fetchLyricsNetease 网易云公开歌词接口（免密钥），中文歌覆盖率高。
 // 先搜索 song id，再取 lrc 歌词；只取文本，不写任何状态。
+//
+// v1.3.141 修复：原实现只按「歌名相似度 + 歌手相似度」选最佳，歌手权重仅 0.3，
+// 同名不同曲（如 BEYOND《无助》vs 黄雨勋《无助》、各种《晴天》翻唱）会配上错误歌词。
+// 现在：歌手必须基本一致（硬门槛），且若拿到本地时长则**时长也要吻合**。
 func fetchLyricsNetease(artist, title string) string {
+	return fetchLyricsNeteaseDur(artist, title, 0)
+}
+
+// fetchLyricsNeteaseDur 带本地时长（秒）的版本，dur<=0 表示未知（跳过时长校验）。
+func fetchLyricsNeteaseDur(artist, title string, dur float64) string {
 	q := strings.TrimSpace(title)
 	if artist != "" {
 		q = artist + " " + q
@@ -486,7 +542,7 @@ func fetchLyricsNetease(artist, title string) string {
 	v.Set("s", q)
 	v.Set("type", "1")
 	v.Set("offset", "0")
-	v.Set("limit", "5")
+	v.Set("limit", "8")
 	req, err := http.NewRequest("POST", "https://music.163.com/api/search/get/web", strings.NewReader(v.Encode()))
 	if err != nil {
 		return ""
@@ -508,20 +564,35 @@ func fetchLyricsNetease(artist, title string) string {
 			Songs []struct {
 				ID   int64  `json:"id"`
 				Name string `json:"name"`
-				Ar   []struct{ Name string `json:"name"` } `json:"artists"`
+				DT   int    `json:"duration"` // 毫秒
+				Ar   []struct {
+					Name string `json:"name"`
+				} `json:"artists"`
 			} `json:"songs"`
 		} `json:"result"`
 	}
 	if json.Unmarshal(b, &sr) != nil || len(sr.Result.Songs) == 0 {
 		return ""
 	}
-	// 选歌手/歌名最匹配的一首
+	// 选歌手/歌名最匹配的一首：歌名权重 0.6 + 歌手 0.4，且歌手必须够像
 	bestID := int64(0)
 	bestScore := -1.0
 	for _, s := range sr.Result.Songs {
-		sc := similarity(strings.ToLower(s.Name), strings.ToLower(title))
+		titleSim := similarity(strings.ToLower(s.Name), strings.ToLower(title))
+		if titleSim < 0.7 {
+			continue // 歌名都对不上，直接跳过
+		}
+		sc := titleSim
 		if artist != "" && len(s.Ar) > 0 {
-			sc = 0.7*sc + 0.3*similarity(strings.ToLower(s.Ar[0].Name), strings.ToLower(artist))
+			artSim := similarity(strings.ToLower(s.Ar[0].Name), strings.ToLower(artist))
+			if artSim < 0.5 {
+				continue // 歌手明显不是同一人 → 拒绝（防同名不同曲）
+			}
+			sc = 0.6*titleSim + 0.4*artSim
+		}
+		// 时长校验：本地时长已知且候选时长明显不符 → 拒绝
+		if dur > 0 && s.DT > 0 && !durationClose(dur, float64(s.DT)/1000.0) {
+			continue
 		}
 		if sc > bestScore {
 			bestScore, bestID = sc, s.ID
@@ -547,7 +618,9 @@ func fetchLyricsNetease(artist, title string) string {
 		return ""
 	}
 	var obj struct {
-		Lrc struct{ Lyric string `json:"lyric"` } `json:"lrc"`
+		Lrc struct {
+			Lyric string `json:"lyric"`
+		} `json:"lrc"`
 	}
 	if json.Unmarshal(b2, &obj) != nil {
 		return ""
@@ -570,6 +643,11 @@ func fetchLyricsNetease(artist, title string) string {
 
 // fetchLyricsFor 匹配到歌手/歌名后取歌词（多源兜底：lyrics.ovh → 网易云）
 func fetchLyricsFor(artist, title string) string {
+	return fetchLyricsForDur(artist, title, 0)
+}
+
+// fetchLyricsForDur 带本地时长（秒）的版本；dur<=0 表示未知，跳过时长校验。
+func fetchLyricsForDur(artist, title string, dur float64) string {
 	if l := fetchLyrics(artist, title); l != "" {
 		return l
 	}
@@ -581,7 +659,7 @@ func fetchLyricsFor(artist, title string) string {
 		}
 	}
 	// 中文歌兜底：网易云（免密钥）
-	if l := fetchLyricsNetease(artist, title); l != "" {
+	if l := fetchLyricsNeteaseDur(artist, title, dur); l != "" {
 		return l
 	}
 	return ""
