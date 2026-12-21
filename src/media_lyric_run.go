@@ -10,19 +10,37 @@ import (
 	"time"
 )
 
-// lyricCollectForSong 为一首歌收集所有歌词候选（内嵌标签 / 同目录歌词文件 / 联网）。
+// lyricCollectForSong 为一首歌收集所有歌词候选（内嵌标签 / 同目录歌词文件 / 联网多源）。
+//
+// v1.3.142 重构：联网部分从「单源串行兜底」改为「多源并发聚合」。
+// 原来只调 fetchLyricsFor（lyrics.ovh 优先），而 lyrics.ovh 对中文歌几乎全部 404
+// （实测晴天/生如夏花/十年/崇拜全取不到）→ 表现就是「歌词整理 0 匹配」。
+// 现在并发向 lrclib / 网易云 / 酷我 / lyrics.ovh 取词，各源结果都过
+// 「歌名+歌手+时长」校验后作为独立候选参与评分，由质量决定最终采用哪一个。
 func lyricCollectForSong(songPath string, allLyricFiles []string, online bool) []lyricCandidate {
 	var cands []lyricCandidate
 	songDir := filepath.Dir(songPath)
 	base := lyricBaseName(songPath)
 	title, artist := splitArtistTitle(base)
 
+	// 读一次元数据（内嵌歌词 + 标签 + 时长都要用）
+	meta, _ := ReadMediaMeta(songPath)
+	// 标签比文件名更权威（整理过的库文件名可能被改过），优先用标签
+	if t := strings.TrimSpace(meta.Title); t != "" {
+		title = t
+	}
+	if a := strings.TrimSpace(meta.Artist); a != "" {
+		artist = a
+	}
+
 	// 1) 内嵌歌词标签
-	if meta, err := ReadMediaMeta(songPath); err == nil && strings.TrimSpace(meta.Lyrics) != "" {
-		c := lyricCandidate{Text: strings.TrimSpace(meta.Lyrics), Source: "tag"}
-		// 内嵌歌词本身就来自这首歌，给满分匹配；仍需打分以参与排序
-		scoreCandidate(&c, title, artist)
-		cands = append(cands, c)
+	if text := strings.TrimSpace(meta.Lyrics); text != "" {
+		text = lyricStripMetaLines(text)
+		if strings.TrimSpace(text) != "" {
+			c := lyricCandidate{Text: text, Source: "tag"}
+			scoreCandidate(&c, title, artist)
+			cands = append(cands, c)
+		}
 	}
 
 	// 2) 歌词文件：优先同目录（避免跨子目录误配），按匹配度由评分函数判定
@@ -42,6 +60,10 @@ func lyricCollectForSong(songPath string, allLyricFiles []string, online bool) [
 		if text == "" {
 			continue
 		}
+		text = lyricStripMetaLines(text)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
 		c := lyricCandidate{Text: text, Path: p, Source: "file"}
 		scoreCandidate(&c, title, artist)
 		// 跨目录的额外降权（同名歌词在别的子文件夹里可能是另一首歌）
@@ -51,23 +73,12 @@ func lyricCollectForSong(songPath string, allLyricFiles []string, online bool) [
 		cands = append(cands, c)
 	}
 
-	// 3) 联网匹配：用歌曲标签或文件名推断歌手/歌名
-	if online {
-		meta, _ := ReadMediaMeta(songPath)
-		at, ti := meta.Artist, meta.Title
-		if strings.TrimSpace(ti) == "" {
-			ti = title
-		}
-		if strings.TrimSpace(at) == "" {
-			at = artist
-		}
-		if strings.TrimSpace(ti) != "" && strings.TrimSpace(at) != "" {
-			// 带上本地时长：同名不同曲（翻唱/同名歌）靠时长把关，避免配错歌词
-			if text := fetchLyricsForDur(at, ti, meta.Duration); strings.TrimSpace(text) != "" {
-				c := lyricCandidate{Text: strings.TrimSpace(text), Source: "online"}
-				scoreCandidate(&c, ti, at)
-				cands = append(cands, c)
-			}
+	// 3) 联网多源聚合：用歌曲标签（或文件名推断）的歌手/歌名 + 本地时长去校验
+	if online && strings.TrimSpace(title) != "" {
+		for _, r := range lyricFetchAll(artist, title, meta.Duration) {
+			c := lyricCandidate{Text: r.Text, Source: r.Source}
+			scoreCandidate(&c, title, artist)
+			cands = append(cands, c)
 		}
 	}
 
@@ -117,9 +128,11 @@ func previewLyricTask(t MediaTask, limit int) (map[string]any, error) {
 			it.Chosen = best.Source
 			it.Score = best.Score
 			it.ChosenLRC = lyricFinalName(p)
+			it.Synced = lyricCountTimestamps(best.Text) >= 3
 			// 目标歌词已存在时也算「已就绪」，预览里应如实展示选中结果而不是报 0
 			it.NeedWrite = true
-			if b, err := os.ReadFile(it.ChosenLRC); err == nil && strings.TrimSpace(string(b)) == strings.TrimSpace(best.Text) {
+			if b, err := os.ReadFile(it.ChosenLRC); err == nil &&
+				strings.TrimSpace(string(b)) == strings.TrimSpace(formatLyricsToLRC(best.Text)) {
 				it.NeedWrite = false // 内容已一致，无需重写
 			}
 			changed++
@@ -144,7 +157,7 @@ func previewLyricTask(t MediaTask, limit int) (map[string]any, error) {
 		"total":   len(files),
 		"changed": changed, // 找到合适歌词的歌曲数（前端按歌词语义展示）
 		"write":   countNeedWrite(items),
-		"note":    "歌词整理：从内嵌标签 / 已有歌词文件 / 联网匹配中，按歌名歌手匹配度与歌词质量为每首歌挑一个最合适的歌词；每首歌只保留一个歌词，多余歌词文件将被删除。",
+		"note":    "歌词整理：并发向酷狗、网易云、酷我、咪咕、lrclib、lyrics.ovh 六个源取词，每首歌按「歌名+歌手+时长」三重校验挑选最匹配的歌词，优先带时间轴的版本；歌词文件名与歌曲文件名一致（仅后缀为 .lrc），多余歌词文件会被删除。",
 	}, nil
 }
 
@@ -200,9 +213,17 @@ func runLyricTask(t MediaTask) {
 			setMediaState(id, func(st *MediaState) { st.Done = i + 1; st.Skipped++ })
 			continue
 		}
-		// 写最终歌词文件（同名 .lrc）
+		// 写最终歌词文件：与歌曲同目录、同主名、.lrc 后缀
 		final := lyricFinalName(p)
-		if err := os.WriteFile(final, []byte(formatLyricsToLRC(best.Text)), 0o644); err != nil {
+		// 已有内容完全一致则不重复写（避免无意义 IO 与时间戳变化）
+		newText := formatLyricsToLRC(best.Text)
+		if old, err := os.ReadFile(final); err == nil && string(old) == newText {
+			mediaLog(id, fmt.Sprintf("· %s：歌词已就绪（%s），跳过写入", filepath.Base(p), lyricSourceLabel(best.Source)))
+			setMediaState(id, func(st *MediaState) { st.Done = i + 1; st.Tagged++ })
+			done++
+			continue
+		}
+		if err := os.WriteFile(final, []byte(newText), 0o644); err != nil {
 			failed++
 			mediaLog(id, "· "+filepath.Base(p)+"：写歌词失败 "+err.Error())
 			setMediaState(id, func(st *MediaState) { st.Done = i + 1; st.Failed++ })
@@ -230,9 +251,13 @@ func runLyricTask(t MediaTask) {
 			}
 		}
 		backed += removeExcessLyrics(related, keep, base)
-		mediaLog(id, fmt.Sprintf("· %s：选用%s歌词（评分 %.0f%%）→ %s",
-			filepath.Base(p), map[string]string{"tag": "内嵌", "file": "文件", "online": "联网"}[best.Source],
-			best.Score*100, filepath.Base(final)))
+		syncedTag := ""
+		if lyricCountTimestamps(best.Text) >= 3 {
+			syncedTag = "，带时间轴"
+		}
+		mediaLog(id, fmt.Sprintf("· %s：选用%s歌词（评分 %.0f%%%s）→ %s",
+			filepath.Base(p), lyricSourceLabel(best.Source),
+			best.Score*100, syncedTag, filepath.Base(final)))
 		setMediaState(id, func(st *MediaState) { st.Done = i + 1; st.Tagged++ })
 		done++
 	}

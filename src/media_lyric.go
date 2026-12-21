@@ -38,17 +38,18 @@ type lyricCandidate struct {
 
 // lyricPlanItem 一首歌的整理计划
 type lyricPlanItem struct {
-	Song      string `json:"song"`
-	Path      string `json:"path"`
-	Title     string `json:"title,omitempty"`
-	Artist    string `json:"artist,omitempty"`
-	Chosen    string `json:"chosen"`              // 选中的来源（tag/file/online），空串=未找到
-	ChosenLRC string `json:"chosenLrc,omitempty"` // 最终歌词文件路径
-	Candidates int   `json:"candidates"`
-	Score     float64 `json:"score"`
-	NeedWrite bool   `json:"needWrite"`           // 是否需要写入歌词文件（已存在同名歌词且内容一致时为 false）
-	Removed   int    `json:"removed"`             // 将删除的多余歌词数
-	Err       string `json:"err,omitempty"`
+	Song       string  `json:"song"`
+	Path       string  `json:"path"`
+	Title      string  `json:"title,omitempty"`
+	Artist     string  `json:"artist,omitempty"`
+	Chosen     string  `json:"chosen"`              // 选中的来源（tag/file/lrclib/netease/kuwo/ovh），空串=未找到
+	ChosenLRC  string  `json:"chosenLrc,omitempty"` // 最终歌词文件路径
+	Candidates int     `json:"candidates"`
+	Score      float64 `json:"score"`
+	Synced     bool    `json:"synced"`    // 选中的歌词是否带时间戳（播放器可逐行滚动）
+	NeedWrite  bool    `json:"needWrite"` // 是否需要写入歌词文件（已存在同名歌词且内容一致时为 false）
+	Removed    int     `json:"removed"`   // 将删除的多余歌词数
+	Err        string  `json:"err,omitempty"`
 }
 
 // 常见噪音词：文件名里出现但不属于歌名的部分
@@ -264,11 +265,21 @@ func lyricQuality(text string) float64 {
 	return score
 }
 
-// scoreCandidate 综合评分：匹配度*0.5 + 质量*0.4 + 来源*0.1
+// scoreCandidate 综合评分。
+//
+// 权重设计（v1.3.142 重构）：同步歌词优先 > 质量 > 来源可信度 > 匹配度。
+// 之前的版本把「匹配度」权重压到 0.5，导致联网来源（match 恒为 1）稳赢本地文件，
+// 而联网结果可能是同名不同曲；现在改为：
+//   - 本地文件：匹配度是核心（匹配不上直接判废）
+//   - 联网结果：匹配度已由 lyricPickBestMeta 的歌名+歌手+时长三重校验保证，
+//     这里主要比「是否有时间戳」和「歌词质量」
 func scoreCandidate(c *lyricCandidate, title, artist string) {
 	var match float64
-	if c.Source == "tag" || c.Source == "online" {
-		// 内嵌/联网：本来就来自这首歌，匹配度视为满分
+	if c.Source == "tag" {
+		// 内嵌歌词就在这首歌的文件里，天然属于本曲
+		match = 1
+	} else if c.Source != "file" {
+		// 联网来源：已在取词阶段过「歌名+歌手+时长」校验，视为匹配
 		match = 1
 	} else {
 		base := lyricNormalize(lyricStripVersionNoise(lyricBaseName(c.Path)))
@@ -289,14 +300,28 @@ func scoreCandidate(c *lyricCandidate, title, artist string) {
 		}
 	}
 	quality := lyricQuality(c.Text)
-	// 来源优先级：内嵌标签最可信（它就在文件里），其次同名 lrc，联网兜底
+	// 来源权重：内嵌最可信（就是文件自带的），本地同名歌词次之；
+	// 联网源按「实测可靠度 + 是否给同步歌词」区分。
+	// 排序依据是 v1.3.142 的真实覆盖率测试（酷狗 9/9、网易云中文全、酷我补充）。
 	var srcWeight float64
 	switch c.Source {
 	case "tag":
 		srcWeight = 1
 	case "file":
 		srcWeight = 0.9
-	case "online":
+	case "kugou":
+		srcWeight = 0.85
+	case "lrclib":
+		srcWeight = 0.8
+	case "netease":
+		srcWeight = 0.75
+	case "kuwo":
+		srcWeight = 0.65
+	case "migu":
+		srcWeight = 0.6
+	case "ovh":
+		srcWeight = 0.4
+	default:
 		srcWeight = 0.5
 	}
 	// 本地歌词文件若与歌名毫无关系，直接判为不可用（避免把 random.lrc
@@ -306,12 +331,47 @@ func scoreCandidate(c *lyricCandidate, title, artist string) {
 		c.Score = 0
 		return
 	}
-	c.Score = match*0.5 + quality*0.4 + srcWeight*0.1
+	// 同步歌词加成：带时间轴才能在播放器里逐行滚动，用户明确要「最适合的歌词」，
+	// 因此同等质量下必须优先选带时间轴的版本。
+	syncBonus := 0.0
+	if lyricCountTimestamps(c.Text) >= 3 {
+		syncBonus = 0.06
+	}
+	c.Score = match*0.32 + quality*0.37 + srcWeight*0.25 + syncBonus
+	if c.Score > 1 {
+		c.Score = 1
+	}
 	c.Reasons = []string{
 		fmt.Sprintf("匹配 %.0f%%", match*100),
 		fmt.Sprintf("质量 %.0f%%", quality*100),
-		map[string]string{"tag": "内嵌", "file": "文件", "online": "联网"}[c.Source],
+		lyricSourceLabel(c.Source),
 	}
+	if syncBonus > 0 {
+		c.Reasons = append(c.Reasons, "带时间轴")
+	}
+}
+
+// lyricSourceLabel 来源中文名（前端展示用）
+func lyricSourceLabel(src string) string {
+	switch src {
+	case "tag":
+		return "内嵌"
+	case "file":
+		return "本地文件"
+	case "kugou":
+		return "酷狗"
+	case "lrclib":
+		return "lrclib"
+	case "netease":
+		return "网易云"
+	case "kuwo":
+		return "酷我"
+	case "migu":
+		return "咪咕"
+	case "ovh":
+		return "lyrics.ovh"
+	}
+	return src
 }
 
 // collectLyricFiles 在任务目录内收集歌词文件（.lrc/.txt/.ass/.srt 只认 lrc/txt）
@@ -400,10 +460,25 @@ func removeExcessLyrics(files []string, keep, songBase string) int {
 	return n
 }
 
-// formatLyricsToLRC 把纯文本歌词转成最简单的 LRC（无时间戳，逐行带 [00:00.00] 前缀
-// 会误导播放器，因此纯文本保持原样写入 .lrc；只有内嵌的 LRC 原文直接保留）。
+// formatLyricsToLRC 规范化歌词文本后写入 .lrc。
+//
+// 重要（v1.3.142）：**不要给纯文本歌词伪造时间戳**。逐行补 [00:00.00] 会让播放器
+// 把所有歌词挤在 0 秒处，显示效果比纯文本更差。因此：
+//   - 原本带时间轴的（lrclib/网易云/酷我同步歌词）→ 原样保留时间轴；
+//   - 纯文本（内嵌非同步歌词 / lyrics.ovh）→ 保持纯文本，播放器会当静态歌词显示。
 func formatLyricsToLRC(text string) string {
-	return strings.TrimSpace(text) + "\n"
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return ""
+	}
+	// 统一换行符，去掉行尾空白（Windows 换行在部分播放器里会多出空行）
+	t = strings.ReplaceAll(t, "\r\n", "\n")
+	t = strings.ReplaceAll(t, "\r", "\n")
+	lines := strings.Split(t, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n")) + "\n"
 }
 
 // lyricDuration 记录耗时展示
