@@ -56,6 +56,9 @@ body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;backgr
    各子板块标签保持固定；搜索/试听结果再多也能向下滚动完整显示（含底部试听播放器） */
 #media-pane-online{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;padding-bottom:20px;overscroll-behavior:contain}
 #media-pane-online .tblwrap{overflow-x:auto}
+/* 在线视频板块（v1.3.146）：与在线音乐一致，面板内部滚动，顶部标题/子板块标签固定 */
+#media-pane-ovideo{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;padding-bottom:20px;overscroll-behavior:contain}
+#media-pane-ovideo .tblwrap{overflow-x:auto}
 
 /* ===== 通用组件 ===== */
 .btn{border:none;border-radius:6px;padding:8px 16px;font-size:14px;cursor:pointer;transition:.15s;display:inline-flex;align-items:center;gap:6px}
@@ -332,8 +335,8 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
 .nat-tip b{display:block;margin-bottom:3px}
 .nat-tip-warn{background:var(--warning-light);border-color:#FFD591;color:#7A3E00}
 /* ===== 媒体管理 ===== */
-.media-tabs{display:flex;gap:8px;margin-bottom:14px}
-.media-tabs .mtab{flex:1;height:42px;border:1px solid var(--border);background:var(--card);color:var(--text2);border-radius:10px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit}
+.media-tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.media-tabs .mtab{flex:1 1 110px;min-width:104px;height:42px;border:1px solid var(--border);background:var(--card);color:var(--text2);border-radius:10px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit}
 .media-tabs .mtab.active{background:var(--primary-light);color:var(--primary);border-color:var(--primary)}
 .mplan{max-height:44vh;overflow:auto;border:1px solid var(--border);border-radius:8px;margin-top:10px}
 .mplan .it{padding:8px 10px;border-bottom:1px solid var(--border);font-size:12px;line-height:1.65}
@@ -633,14 +636,16 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
         <div class="page-head"><h2>媒体管理</h2><span class="sub" id="media-sub"></span><div class="spacer"></div><button class="btn btn-primary btn-sm" onclick="loadMediaTasks()">刷新</button></div>
         <div class="media-tabs">
           <button class="mtab active" id="mtab-vdl" onclick="mediaSwitch('vdl')">⬇️ 视频下载</button>
-          <button class="mtab" id="mtab-mdl" onclick="mediaSwitch('mdl')">🎵 音乐下载</button>
           <button class="mtab" id="mtab-video" onclick="mediaSwitch('video')">📁 视频管理</button>
+          <button class="mtab" id="mtab-ovideo" onclick="mediaSwitch('ovideo')">📺 在线视频</button>
+          <button class="mtab" id="mtab-mdl" onclick="mediaSwitch('mdl')">🎵 音乐下载</button>
           <button class="mtab" id="mtab-audio" onclick="mediaSwitch('audio')">🎵 音乐管理</button>
           <button class="mtab" id="mtab-online" onclick="mediaSwitch('online')">🎧 在线音乐</button>
         </div>
         <div id="media-pane-vdl" style="display:none"></div>
         <div id="media-pane-mdl" style="display:none"></div>
         <div id="media-pane-online" style="display:none"></div>
+        <div id="media-pane-ovideo" style="display:none"></div>
         <div class="rows sticky-list" id="media-rows" style="display:none"></div>
       </div>
 
@@ -1341,13 +1346,14 @@ let mediaCache = [], mediaStates = {}, mediaTab = 'vdl', mediaTimer = null;
 
 function mediaSwitch(kind){
   mediaTab = kind;
-  for(const k of ['video','audio','vdl','mdl','online']){
+  for(const k of ['video','audio','vdl','mdl','online','ovideo']){
     const el = document.getElementById('mtab-' + k);
     if(el) el.classList.toggle('active', kind === k);
   }
   document.getElementById('media-pane-vdl').style.display = kind === 'vdl' ? '' : 'none';
   document.getElementById('media-pane-mdl').style.display = kind === 'mdl' ? '' : 'none';
   document.getElementById('media-pane-online').style.display = kind === 'online' ? '' : 'none';
+  document.getElementById('media-pane-ovideo').style.display = kind === 'ovideo' ? '' : 'none';
   document.getElementById('media-rows').style.display = (kind === 'video' || kind === 'audio') ? '' : 'none';
   // 整理页面的副标题/右上刷新按钮只在整理 tab 显示
   const sub = document.getElementById('media-sub');
@@ -1386,6 +1392,7 @@ function renderMediaPage(){
   if(mediaTab === 'vdl'){ dlVideoRender(); return; }
   if(mediaTab === 'mdl'){ dlMusicRender(); return; }
   if(mediaTab === 'online'){ onlineRender(); return; }
+  if(mediaTab === 'ovideo'){ ovideoRender(); return; }
   dlListKind = null;
   const isV = mediaTab === 'video';
   // 音乐管理 tab 同时展示「音频整理」与「歌词整理」两类任务
@@ -1825,6 +1832,181 @@ async function onlineDownload(guid){
     const j = await api('/api/online/download', {method:'POST', body: JSON.stringify({guid: guid}), timeoutMs: 25000});
     toast(j.msg || '已加入下载列表', j.dup ? '' : 'ok');
   }catch(e){ toast(e.message, 'err'); }
+}
+
+/* ---------- 在线视频（v1.3.146）：可逆接管飞牛影视，在线资源前排、本地媒体库往后排 ---------- */
+let ovStatus = null, ovSources = [], ovBusy = false, ovSearchItems = [], ovSearchBusy = false, ovSearchQ = '';
+
+function ovideoCopy(title){
+  try{ navigator.clipboard.writeText(title); toast('已复制片名：' + title, 'ok'); }
+  catch(e){ toast('复制失败，请手动复制', 'err'); }
+}
+
+function ovideoRender(){
+  const pane = document.getElementById('media-pane-ovideo');
+  if(!pane) return;
+  if(!ovStatus){
+    pane.innerHTML = '<div class="proxy-hint">正在读取在线视频状态…</div>';
+    ovideoLoadStatus();
+    return;
+  }
+  const st = ovStatus, cfg = st.config || {}, stats = st.stats || {};
+  const running = !!st.running;
+  if(!ovSources || !ovSources.length) ovSources = (cfg.sources || []).slice();
+  const badge = running
+    ? '<span class="badge badge-green">运行中 · 已接管飞牛影视</span>'
+    : (st.error ? '<span class="badge" style="background:var(--warn-light);color:#8a5d00">未接管（有错误）</span>'
+                : '<span class="badge badge-gray">未接管</span>');
+  let h = '';
+  h += '<div class="proxy-hint">在线视频原理：借鉴 fnmedia-ext 的可逆代理思路，不修改飞牛影视、不写官方数据库，安全接管飞牛影视的本地接口（可随时「停止并恢复」回到官方直连）。开启后，在飞牛影视里搜索影片时，在线资源会排在前面（带【在线】标记），本地媒体库往后排；点【在线】影片可直接播放（HLS 代理，支持拖动进度与选集）。停止接管或卸载 X-Box 后，飞牛影视立即恢复本地媒体库原样。</div>';
+
+  h += '<div class="card" style="margin-bottom:12px"><h3>飞牛影视接入 ' + badge +
+    '<span class="h-action"><button class="btn btn-sm" onclick="ovideoLoadStatus()">刷新状态</button> ' +
+    (running
+      ? '<button class="btn btn-sm" ' + (ovBusy ? 'disabled' : '') + ' onclick="ovideoToggle(false)">停止并恢复本地媒体库</button>'
+      : '<button class="btn btn-primary btn-sm" ' + (ovBusy ? 'disabled' : '') + ' onclick="ovideoToggle(true)">开启在线视频扩展</button>') +
+    '</span></h3>';
+  h += '<div style="display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12px;color:var(--text2)">' +
+    '<span>接入路径：<code>' + esc(st.target || '') + '</code></span>' +
+    '<span>上游：<code>' + esc(st.upstream || '') + '</code></span>' +
+    '<span>官方 socket：' + (st.targetOk ? '正常' : '未检测到') + '</span>' +
+    '<span>已登记在线影片：' + (st.titles || 0) + '</span></div>';
+  if(st.error) h += '<div class="proxy-hint" style="margin-top:8px;color:#b45309">上次错误：' + esc(st.error) + '</div>';
+  h += '<div style="display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12px;color:var(--text3);margin-top:6px">' +
+    '<span>合并搜索：' + (stats.search || 0) + ' 次 / 注入 ' + (stats.merged || 0) + ' 部</span>' +
+    '<span>详情/选集：' + (stats.detail || 0) + ' 次</span>' +
+    '<span>播放地址：' + (stats.stream || 0) + ' 次</span>' +
+    '<span>流代理：' + (stats.proxy || 0) + ' 次 / ' + (stats.proxyMB || 0) + ' MB</span></div></div>';
+
+  h += '<div class="card" style="margin-bottom:12px"><h3>排序与搜索设置</h3><div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-size:12px">' +
+    '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-first" ' + (cfg.onlineFirst ? 'checked' : '') + '> 在线结果排在前面（本地媒体库往后排）</label>' +
+    '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-junk" ' + (cfg.filterJunk ? 'checked' : '') + '> 过滤预告 / 解说 / 花絮</label>' +
+    '<label>每关键词最多 <input type="number" id="ov-max" min="1" max="50" value="' + (cfg.maxPerKeyword || 12) + '" style="width:60px"> 部</label>' +
+    '<label>等待资源站 <input type="number" id="ov-time" min="2" max="20" value="' + (cfg.timeoutS || 6) + '" style="width:56px"> 秒</label>' +
+    '<button class="btn btn-primary btn-sm" onclick="ovideoSaveCfg()">保存设置</button></div></div>';
+
+  h += '<div class="card" style="margin-bottom:12px"><h3>在线资源站<span class="h-action" style="font-weight:normal;font-size:11px;color:var(--text3)">苹果 CMS 采集接口，可自行增删</span></h3>';
+  if(ovSources.length){
+    h += '<div style="display:flex;flex-direction:column;gap:6px;font-size:12px">';
+    ovSources.forEach((s, i) => {
+      h += '<div style="display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--border);border-radius:8px">' +
+        '<input type="checkbox" id="ov-src-' + i + '" ' + (s.enabled ? 'checked' : '') + '>' +
+        '<b style="flex:0 0 auto">' + esc(s.name || s.id) + '</b>' +
+        (s.builtin ? '<span class="badge badge-gray" style="font-size:10px">内置</span>' : '<span class="badge badge-green" style="font-size:10px">自定义</span>') +
+        '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text3)">' + esc(s.api || '') + '</span>' +
+        '<button class="btn btn-sm" onclick="ovideoDelSource(' + i + ')">删除</button></div>';
+    });
+    h += '</div>';
+  } else {
+    h += '<div style="font-size:12px;color:var(--text3)">暂无资源站，请在下方添加。</div>';
+  }
+  h += '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px"><input type="text" id="ov-new-name" placeholder="名称（如：暴风资源）" style="flex:1;min-width:140px">' +
+    '<input type="text" id="ov-new-api" placeholder="CMS 采集接口（如 https://xxx/api.php/provide/vod/）" style="flex:2;min-width:220px">' +
+    '<button class="btn btn-primary btn-sm" onclick="ovideoAddSource()">添加资源站</button></div>';
+  h += '<div style="font-size:11px;color:var(--text3);margin-top:6px">提示：资源站的启用/删除/添加会立即保存；改动后重新搜索即可生效（无需重启飞牛影视）。</div></div>';
+
+  h += '<div class="card"><h3>在线视频搜索与测试<span class="h-action" style="font-weight:normal;font-size:11px;color:var(--text3)">与飞牛影视内注入的结果同源</span></h3>' +
+    '<div style="display:flex;gap:8px;margin-bottom:8px"><input type="text" id="ov-q" placeholder="搜索影片名，例如：庆余年 / 流浪地球" style="flex:1" value="' + esc(ovSearchQ) + '" onkeydown="if(event.key===\'Enter\')ovideoSearch()">' +
+    '<button class="btn btn-primary btn-sm" ' + (ovSearchBusy ? 'disabled' : '') + ' onclick="ovideoSearch()">' + (ovSearchBusy ? '搜索中…' : '搜索') + '</button></div>';
+  if(ovSearchItems.length){
+    h += '<div class="tblwrap"><table class="tbl"><thead><tr><th>片名</th><th style="width:8%">类型</th><th style="width:8%">年份</th><th style="width:14%">来源</th><th style="width:8%">集数</th><th style="width:10%">操作</th></tr></thead><tbody>';
+    ovSearchItems.forEach(it => {
+      h += '<tr><td style="max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(it.title || '') + '">' + esc(it.title || '') +
+        (it.remarks ? ' <span style="color:var(--text3);font-size:11px">' + esc(it.remarks) + '</span>' : '') + '</td>' +
+        '<td>' + esc(it.type || '') + '</td><td>' + esc(it.year || '') + '</td><td>' + esc(it.sourceName || it.source || '') + '</td>' +
+        '<td>' + (it.episodes || 1) + '</td>' +
+        '<td><button class="btn btn-sm" data-title="' + esc(it.title || '') + '" onclick="ovideoCopy(this.getAttribute(\'data-title\'))">复制片名</button></td></tr>';
+    });
+    h += '</tbody></table></div>';
+  } else if(ovSearchQ && !ovSearchBusy){
+    h += '<div style="font-size:12px;color:var(--text3)">没有匹配结果，换个关键词或添加更多资源站试试。</div>';
+  }
+  h += '<div style="font-size:11px;color:var(--text3);margin-top:6px">开启接管后，到飞牛影视搜索同一片名：带【在线】的在线结果会排在本地媒体库前面，点击即可选线路播放。</div></div>';
+  pane.innerHTML = h;
+}
+
+function ovSyncSrcFromDom(){
+  (ovSources || []).forEach((s, i) => {
+    const el = document.getElementById('ov-src-' + i);
+    if(el) s.enabled = !!el.checked;
+  });
+}
+
+async function ovideoLoadStatus(){
+  try{
+    ovStatus = await api('/api/online-video/status');
+    ovSources = ((ovStatus.config || {}).sources || []).slice();
+    ovideoRender();
+  }catch(e){
+    const pane = document.getElementById('media-pane-ovideo');
+    if(pane) pane.innerHTML = '<div class="proxy-hint" style="color:#b45309">读取状态失败：' + esc(e.message) + '</div>';
+  }
+}
+
+async function ovideoToggle(enable){
+  if(ovBusy) return;
+  ovBusy = true; ovideoRender();
+  try{
+    ovStatus = await api(enable ? '/api/online-video/enable' : '/api/online-video/disable', {method:'POST', body:'{}', timeoutMs:20000});
+    toast(enable ? '已开启在线视频扩展' : '已停止并恢复飞牛影视本地媒体库', 'ok');
+  }catch(e){
+    toast(e.message, 'err');
+    try{ ovStatus = await api('/api/online-video/status'); }catch(_){}
+  }
+  ovBusy = false; ovideoRender();
+}
+
+async function ovideoSaveCfg(){
+  ovSyncSrcFromDom();
+  const first = document.getElementById('ov-first');
+  const junk = document.getElementById('ov-junk');
+  const maxEl = document.getElementById('ov-max');
+  const timeEl = document.getElementById('ov-time');
+  const body = {
+    onlineFirst: !!(first && first.checked),
+    filterJunk: !!(junk && junk.checked),
+    maxPerKeyword: parseInt(maxEl ? maxEl.value : '12', 10) || 12,
+    timeoutS: parseInt(timeEl ? timeEl.value : '6', 10) || 6,
+    sources: ovSources || [],
+  };
+  try{
+    ovStatus = await api('/api/online-video/config', {method:'POST', body: JSON.stringify(body)});
+    ovSources = ((ovStatus.config || {}).sources || []).slice();
+    toast('设置已保存', 'ok');
+  }catch(e){ toast(e.message, 'err'); }
+  ovideoRender();
+}
+
+async function ovideoAddSource(){
+  ovSyncSrcFromDom();
+  const n = document.getElementById('ov-new-name');
+  const a = document.getElementById('ov-new-api');
+  const name = (n ? n.value : '').trim();
+  const apiUrl = (a ? a.value : '').trim();
+  if(!name || !apiUrl){ toast('请填写名称和接口地址', 'err'); return; }
+  if(!/^https?:\/\//i.test(apiUrl)){ toast('接口地址需以 http:// 或 https:// 开头', 'err'); return; }
+  ovSources = (ovSources || []).slice();
+  ovSources.push({id: 'custom' + Date.now(), name: name, api: apiUrl, enabled: true, builtin: false});
+  await ovideoSaveCfg();
+}
+
+async function ovideoDelSource(i){
+  ovSyncSrcFromDom();
+  ovSources = (ovSources || []).slice();
+  ovSources.splice(i, 1);
+  await ovideoSaveCfg();
+}
+
+async function ovideoSearch(){
+  const inp = document.getElementById('ov-q');
+  ovSearchQ = (inp ? inp.value : '').trim();
+  if(!ovSearchQ){ toast('请输入关键词', 'err'); return; }
+  ovSearchBusy = true; ovSearchItems = []; ovideoRender();
+  try{
+    const j = await api('/api/online-video/search?q=' + encodeURIComponent(ovSearchQ), {timeoutMs: 25000});
+    ovSearchItems = j.items || [];
+  }catch(e){ toast(e.message, 'err'); }
+  ovSearchBusy = false; ovideoRender();
 }
 
 /* ---------- 目录选择器（媒体管理专用） ---------- */

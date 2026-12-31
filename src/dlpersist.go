@@ -191,6 +191,8 @@ func dlPersistHandleExit() {
 		dlPersistWrite()
 		// 在线音乐：退出前把飞牛音乐 socket 恢复原位，避免官方音乐不可用
 		onlineMusicShutdown()
+		// 在线视频：退出前把飞牛影视 socket 恢复原位，避免官方影视不可用
+		onlineVideoShutdown()
 		os.Exit(0)
 	}()
 }

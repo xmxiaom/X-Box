@@ -1,0 +1,888 @@
+package main
+
+// 在线视频板块（v1.3.146）：飞牛影视（trim.media）可逆在线扩展
+//
+// 思路借鉴开源项目 yujian0815/fnmedia-ext（MIT）：飞牛影视 Web/App/iOS/TV 都经
+// nginx 的 unix socket /var/run/trim_media.sock 访问后端。在不改 nginx、不改官方
+// 二进制、不写官方数据库的前提下，把该 socket 让位给本进程：
+//
+//   飞牛影视客户端 → nginx → /var/run/trim_media.sock（X-Box 代理）
+//                              ├─ 未拦截接口（本地媒体库/收藏/播放记录等）→ trim_media_upstream.sock
+//                              ├─ /v/api/v1/search/list    官方本地结果 + 在线影视结果（在线在前，本地媒体库往后排）
+//                              ├─ /v/api/v1/item|season|episode|stream|play 在线条目 → 本地合成协议结构
+//                              └─ /v/media/online/...      HLS 播放列表改写与分片/直链代理
+//
+// 可逆：停止板块即关闭监听并把原 socket 改名回原位，飞牛影视立刻恢复本地库原样；
+// 关闭或卸载 X-Box 时退出钩子也会自动恢复。
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	ovDefaultTarget   = "/var/run/trim_media.sock"
+	ovDefaultUpstream = "/var/run/trim_media_upstream.sock"
+	ovConfigFile      = "online-video.json"
+	ovTitlesFile      = "online-video-titles.json"
+	ovMaxTitles       = 600
+	ovDefaultLimit    = 12
+	ovDefaultTimeout  = 6
+)
+
+// ovSource 一个苹果 CMS 资源站
+type ovSource struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	API     string `json:"api"`
+	Enabled bool   `json:"enabled"`
+	Builtin bool   `json:"builtin,omitempty"`
+}
+
+// ovConfig 在线视频配置（${XBOX_DATA}/online-video.json）
+type ovConfig struct {
+	Enabled       bool       `json:"enabled"`       // 启动时自动接管
+	OnlineFirst   bool       `json:"onlineFirst"`   // 在线结果排在本地媒体库前面（默认开）
+	MaxPerKeyword int        `json:"maxPerKeyword"` // 每个关键词最多注入多少条在线结果
+	TimeoutS      int        `json:"timeoutS"`      // 等待资源站搜索的最长秒数
+	FilterJunk    bool       `json:"filterJunk"`    // 过滤预告/解说/花絮等噪音
+	Sources       []ovSource `json:"sources"`
+}
+
+// ovStats 运行统计
+type ovStats struct {
+	Search  int64 `json:"search"`  // 合并过的搜索次数
+	Merged  int64 `json:"merged"`  // 注入的在线卡片总数
+	Detail  int64 `json:"detail"`  // 在线详情/季集请求数
+	Stream  int64 `json:"stream"`  // 播放地址请求数
+	Proxy   int64 `json:"proxy"`   // HLS/分片/直链代理请求数
+	ProxyMB int64 `json:"proxyMB"` // 代理音视频字节（MB）
+}
+
+// onlineVideo 在线视频管理器
+type onlineVideo struct {
+	mu       sync.Mutex
+	dataDir  string
+	target   string
+	upstream string
+
+	cfg     ovConfig
+	running bool
+	ln      net.Listener
+	srv     *http.Server
+	srvDone chan struct{}
+	errMsg  string
+	startAt time.Time
+	stats   ovStats
+
+	titles     map[string]*ovTitle // key = sourceId|vodId
+	titleOrder []string
+
+	upstreamCli *http.Client
+	// 测试注入点
+	searchHook func(ctx context.Context, q string) []*ovTitle
+}
+
+var ov = &onlineVideo{titles: map[string]*ovTitle{}}
+
+// ovInit 初始化在线视频子系统（main 启动时调用）
+func ovInit(dataDir string) {
+	ov.mu.Lock()
+	ov.dataDir = dataDir
+	ov.target = strings.TrimSpace(os.Getenv("XBOX_ONLINE_VIDEO_TARGET_SOCKET"))
+	if ov.target == "" {
+		ov.target = ovDefaultTarget
+	}
+	ov.upstream = strings.TrimSpace(os.Getenv("XBOX_ONLINE_VIDEO_UPSTREAM_SOCKET"))
+	if ov.upstream == "" {
+		ov.upstream = ovDefaultUpstream
+	}
+	ov.cfg = ovDefaultConfig()
+	ov.mu.Unlock()
+
+	ov.loadConfig()
+	ov.loadTitles()
+
+	ov.mu.Lock()
+	enabled := ov.cfg.Enabled
+	ov.mu.Unlock()
+	go func() {
+		defer func() { _ = recover() }()
+		if enabled {
+			ov.startWithRetry(12, 10*time.Second)
+		}
+		ov.watchdog()
+	}()
+}
+
+// ovDefaultSources 内置资源站（2026-12 实测可访问的苹果 CMS 公共接口；可停用/删除/自定义）
+func ovDefaultSources() []ovSource {
+	return []ovSource{
+		{ID: "360zy", Name: "360资源", API: "https://360zy.com/api.php/provide/vod/at/json", Enabled: true, Builtin: true},
+		{ID: "baofeng", Name: "暴风资源", API: "https://bfzyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
+		{ID: "liangzi", Name: "量子资源", API: "https://cj.lziapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
+		{ID: "feifan", Name: "非凡资源", API: "https://cj.ffzyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
+		{ID: "hongniu", Name: "红牛资源", API: "https://www.hongniuzy2.com/api.php/provide/vod/at/json", Enabled: true, Builtin: true},
+		{ID: "jisu", Name: "极速资源", API: "https://jszyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
+	}
+}
+
+// ovDefaultConfig 默认配置
+func ovDefaultConfig() ovConfig {
+	return ovConfig{
+		Enabled:       false,
+		OnlineFirst:   true,
+		MaxPerKeyword: ovDefaultLimit,
+		TimeoutS:      ovDefaultTimeout,
+		FilterJunk:    true,
+		Sources:       ovDefaultSources(),
+	}
+}
+
+// ovNormalizeConfig 归一化配置（补齐字段/范围裁剪/源校验）
+func ovNormalizeConfig(c ovConfig) ovConfig {
+	if c.MaxPerKeyword <= 0 || c.MaxPerKeyword > 50 {
+		c.MaxPerKeyword = ovDefaultLimit
+	}
+	if c.TimeoutS <= 0 || c.TimeoutS > 20 {
+		c.TimeoutS = ovDefaultTimeout
+	}
+	seen := map[string]bool{}
+	var srcs []ovSource
+	for i, s := range c.Sources {
+		s.ID = strings.TrimSpace(s.ID)
+		s.Name = strings.TrimSpace(s.Name)
+		s.API = strings.TrimSpace(s.API)
+		if s.API == "" {
+			continue
+		}
+		if !strings.HasPrefix(s.API, "http://") && !strings.HasPrefix(s.API, "https://") {
+			s.API = "https://" + s.API
+		}
+		if s.ID == "" {
+			s.ID = fmt.Sprintf("custom%d", i+1)
+		}
+		if seen[s.ID] {
+			continue
+		}
+		seen[s.ID] = true
+		if s.Name == "" {
+			s.Name = s.ID
+		}
+		srcs = append(srcs, s)
+	}
+	if len(srcs) == 0 {
+		srcs = ovDefaultSources()
+	}
+	c.Sources = srcs
+	return c
+}
+
+func (o *onlineVideo) configPath() string { return filepath.Join(o.dataDir, ovConfigFile) }
+func (o *onlineVideo) titlesPath() string { return filepath.Join(o.dataDir, ovTitlesFile) }
+
+// loadConfig 读取配置
+func (o *onlineVideo) loadConfig() {
+	b, err := os.ReadFile(o.configPath())
+	if err != nil {
+		return
+	}
+	var c ovConfig
+	if json.Unmarshal(b, &c) == nil {
+		o.mu.Lock()
+		o.cfg = ovNormalizeConfig(c)
+		o.mu.Unlock()
+	}
+}
+
+// saveConfigLocked 保存配置（调用方持锁）
+func (o *onlineVideo) saveConfigLocked() {
+	if o.dataDir == "" {
+		return
+	}
+	b, err := json.MarshalIndent(o.cfg, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := o.configPath() + ".tmp"
+	if os.WriteFile(tmp, b, 0o644) == nil {
+		_ = os.Rename(tmp, o.configPath())
+	}
+}
+
+// loadTitles 读取缓存影片
+func (o *onlineVideo) loadTitles() {
+	b, err := os.ReadFile(o.titlesPath())
+	if err != nil {
+		return
+	}
+	var doc struct {
+		Titles []*ovTitle `json:"titles"`
+	}
+	if json.Unmarshal(b, &doc) != nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, t := range doc.Titles {
+		if t == nil || t.SourceID == "" || t.VodID == "" {
+			continue
+		}
+		k := t.SourceID + "|" + t.VodID
+		if _, ok := o.titles[k]; !ok {
+			o.titleOrder = append(o.titleOrder, k)
+		}
+		o.titles[k] = t
+	}
+	o.trimTitlesLocked()
+}
+
+// saveTitles 保存缓存（原子替换）
+func (o *onlineVideo) saveTitles() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.saveTitlesLocked()
+}
+
+func (o *onlineVideo) saveTitlesLocked() {
+	if o.dataDir == "" {
+		return
+	}
+	titles := make([]*ovTitle, 0, len(o.titleOrder))
+	for _, k := range o.titleOrder {
+		if t := o.titles[k]; t != nil {
+			titles = append(titles, t)
+		}
+	}
+	b, err := json.Marshal(map[string]any{"titles": titles})
+	if err != nil {
+		return
+	}
+	tmp := o.titlesPath() + ".tmp"
+	if os.WriteFile(tmp, b, 0o644) == nil {
+		_ = os.Rename(tmp, o.titlesPath())
+	}
+}
+
+func (o *onlineVideo) trimTitlesLocked() {
+	for len(o.titleOrder) > ovMaxTitles {
+		k := o.titleOrder[0]
+		o.titleOrder = o.titleOrder[1:]
+		delete(o.titles, k)
+	}
+}
+
+// putTitle 登记影片缓存
+func (o *onlineVideo) putTitle(t *ovTitle) {
+	if t == nil || t.SourceID == "" || t.VodID == "" {
+		return
+	}
+	k := t.SourceID + "|" + t.VodID
+	o.mu.Lock()
+	if _, ok := o.titles[k]; !ok {
+		o.titleOrder = append(o.titleOrder, k)
+	}
+	if t.At.IsZero() {
+		t.At = time.Now()
+	}
+	o.titles[k] = t
+	o.trimTitlesLocked()
+	o.mu.Unlock()
+}
+
+// snapshotConfig 当前配置副本
+func (o *onlineVideo) snapshotConfig() ovConfig {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	c := o.cfg
+	c.Sources = append([]ovSource(nil), o.cfg.Sources...)
+	return c
+}
+
+// findSource 按 id 查资源站配置
+func (o *onlineVideo) findSource(id string) (ovSource, bool) {
+	c := o.snapshotConfig()
+	for _, s := range c.Sources {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	return ovSource{}, false
+}
+
+// ensureTitle 取影片信息：缓存优先，缺失时按 vod_id 拉资源站详情补齐
+func (o *onlineVideo) ensureTitle(ctx context.Context, sourceID, vodID string) *ovTitle {
+	key := sourceID + "|" + vodID
+	o.mu.Lock()
+	if t := o.titles[key]; t != nil && (len(t.Lines) > 0 || t.At.After(time.Now().Add(-10*time.Minute))) {
+		cp := *t
+		o.mu.Unlock()
+		return &cp
+	}
+	o.mu.Unlock()
+	src, ok := o.findSource(sourceID)
+	if !ok {
+		return nil
+	}
+	t, err := ovFetchDetail(ctx, src, vodID)
+	if err != nil {
+		// 取不到详情时退回已有缓存（可能是搜索时保存的简要信息）
+		o.mu.Lock()
+		if cached := o.titles[key]; cached != nil {
+			cp := *cached
+			o.mu.Unlock()
+			return &cp
+		}
+		o.mu.Unlock()
+		return nil
+	}
+	o.putTitle(t)
+	o.saveTitles()
+	cp := *t
+	return &cp
+}
+
+// ---------- 在线搜索聚合 ----------
+
+// ovTokenize 关键词切分（空格分隔，小写）
+func ovTokenize(q string) []string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(q)))
+	if len(fields) == 0 {
+		return nil
+	}
+	return fields
+}
+
+// ovRelevance 相关性：命中的关键词 token 数
+func ovRelevance(t *ovTitle, tokens []string) int {
+	if len(tokens) == 0 {
+		return 0
+	}
+	hay := strings.ToLower(t.Name + " " + t.TypeName + " " + t.Actor)
+	n := 0
+	for _, tk := range tokens {
+		if strings.Contains(hay, tk) {
+			n++
+		}
+	}
+	return n
+}
+
+// ovIsJunk 是否噪音条目（预告/解说/花絮等）
+func ovIsJunk(t *ovTitle) bool {
+	hay := t.Name + " " + t.Remarks
+	for _, k := range ovJunkKeywords {
+		if strings.Contains(hay, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// searchOnline 并发搜索所有启用的资源站（最多等待 TimeoutS 秒返回已到达结果）。
+// 结果按「相关性降序 → 资源站顺序」排序，按影片名去重，并写入缓存。
+func (o *onlineVideo) searchOnline(ctx context.Context, q string) []*ovTitle {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return nil
+	}
+	cfg := o.snapshotConfig()
+	if cfg.TimeoutS <= 0 {
+		cfg.TimeoutS = ovDefaultTimeout
+	}
+	var enabled []ovSource
+	for _, s := range cfg.Sources {
+		if s.Enabled && strings.TrimSpace(s.API) != "" {
+			enabled = append(enabled, s)
+		}
+	}
+	if len(enabled) == 0 {
+		return nil
+	}
+	type res struct {
+		idx   int
+		items []*ovTitle
+	}
+	results := make([][]*ovTitle, len(enabled))
+	done := make(chan int, len(enabled))
+	for i, src := range enabled {
+		go func(i int, src ovSource) {
+			// 每个源只上报一次完成（panic 也上报，避免拖到超时）
+			defer func() { _ = recover(); done <- i }()
+			sctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutS)*time.Second+2*time.Second)
+			defer cancel()
+			items, _ := ovSearchSource(sctx, src, q)
+			results[i] = items
+		}(i, src)
+	}
+	timer := time.NewTimer(time.Duration(cfg.TimeoutS) * time.Second)
+	defer timer.Stop()
+	got := 0
+collect:
+	for got < len(enabled) {
+		select {
+		case <-done:
+			got++
+		case <-timer.C:
+			break collect
+		case <-ctx.Done():
+			break collect
+		}
+	}
+	buckets := results
+	tokens := ovTokenize(q)
+	type cand struct {
+		t     *ovTitle
+		rel   int
+		order int
+	}
+	var all []cand
+	for i, bucket := range buckets {
+		for _, t := range bucket {
+			if t == nil || strings.TrimSpace(t.Name) == "" {
+				continue
+			}
+			if cfg.FilterJunk && ovIsJunk(t) {
+				continue
+			}
+			all = append(all, cand{t: t, rel: ovRelevance(t, tokens), order: i})
+		}
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].rel != all[j].rel {
+			return all[i].rel > all[j].rel
+		}
+		return all[i].order < all[j].order
+	})
+	seen := map[string]bool{}
+	var out []*ovTitle
+	for _, c := range all {
+		key := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(c.t.Name), " ", ""))
+		if seen[key] {
+			continue // 同名影片保留先出现的来源（资源站优先级顺序）
+		}
+		seen[key] = true
+		o.putTitle(c.t)
+		out = append(out, c.t)
+		if len(out) >= cfg.MaxPerKeyword {
+			break
+		}
+	}
+	if len(out) > 0 {
+		o.saveTitles()
+	}
+	return out
+}
+
+// ---------- socket 接管 / 恢复（与在线音乐同构） ----------
+
+func (o *onlineVideo) startWithRetry(tries int, gap time.Duration) {
+	for i := 0; i < tries; i++ {
+		if err := o.enable(); err == nil {
+			return
+		} else {
+			o.mu.Lock()
+			o.errMsg = err.Error()
+			o.mu.Unlock()
+			log.Printf("在线视频：接管飞牛影视失败（第 %d 次）：%v", i+1, err)
+		}
+		o.mu.Lock()
+		still := o.cfg.Enabled
+		o.mu.Unlock()
+		if !still {
+			return
+		}
+		time.Sleep(gap)
+	}
+}
+
+// enable 接管飞牛影视 socket（幂等）：原 socket 让位到 upstream，本进程在原路径监听
+func (o *onlineVideo) enable() error {
+	o.mu.Lock()
+	if o.running {
+		o.mu.Unlock()
+		return nil
+	}
+	target, upstream := o.target, o.upstream
+	o.mu.Unlock()
+
+	targetExists := omIsSocket(target)
+	upExists := omIsSocket(upstream)
+	movedByUs := false
+	if !targetExists && !upExists {
+		return fmt.Errorf("未检测到飞牛影视运行套接字（%s），请先安装并启动「飞牛影视」", target)
+	}
+	if targetExists {
+		if omDialProbe(target, 800*time.Millisecond) {
+			if !upExists {
+				if err := os.Rename(target, upstream); err != nil {
+					return fmt.Errorf("让位飞牛影视 socket 失败：%v", err)
+				}
+				movedByUs = true
+			} else {
+				return fmt.Errorf("检测到 %s 已被其它代理占用，请先停止它（或重启飞牛影视）后再试", target)
+			}
+		} else {
+			if upExists {
+				_ = os.Remove(target)
+			} else {
+				if err := os.Rename(target, upstream); err != nil {
+					return fmt.Errorf("让位飞牛影视 socket 失败：%v", err)
+				}
+				movedByUs = true
+			}
+		}
+	} else if !omDialProbe(upstream, 800*time.Millisecond) {
+		return fmt.Errorf("上游 socket %s 不可用，无法接管", upstream)
+	}
+
+	cli := omUnixClient(upstream)
+	ln, err := net.Listen("unix", target)
+	if err != nil {
+		if movedByUs {
+			_ = os.Remove(target)
+			_ = os.Rename(upstream, target)
+		}
+		return fmt.Errorf("监听 %s 失败：%v", target, err)
+	}
+	_ = os.Chmod(target, 0o666)
+
+	o.mu.Lock()
+	o.upstreamCli = cli
+	o.ln = ln
+	o.srv = &http.Server{Handler: o}
+	o.srvDone = make(chan struct{})
+	o.running = true
+	o.errMsg = ""
+	o.startAt = time.Now()
+	srv, done := o.srv, o.srvDone
+	o.mu.Unlock()
+
+	go func() {
+		defer close(done)
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed && !strings.Contains(err.Error(), "use of closed") {
+			log.Printf("在线视频代理退出：%v", err)
+			o.mu.Lock()
+			o.running = false
+			o.errMsg = "代理监听异常退出：" + err.Error()
+			o.mu.Unlock()
+		}
+	}()
+
+	if err := ovUpstreamHealth(cli); err != nil {
+		o.stopListener()
+		if movedByUs {
+			_ = os.Remove(target)
+			_ = os.Rename(upstream, target)
+		}
+		return fmt.Errorf("飞牛影视上游健康检查失败：%v", err)
+	}
+	log.Printf("在线视频：已接管飞牛影视 socket（%s → %s）", target, upstream)
+	return nil
+}
+
+// ovUpstreamHealth 上游可达性检查（任意 HTTP 响应即视为可达）
+func ovUpstreamHealth(cli *http.Client) error {
+	req, err := http.NewRequest("GET", "http://localhost/v/api/v1/search/list?q=", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "XBox-OnlineVideo/1.0")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return nil
+}
+
+// stopListener 关闭监听/服务（不持锁调用）
+func (o *onlineVideo) stopListener() {
+	o.mu.Lock()
+	ln, srv, done := o.ln, o.srv, o.srvDone
+	o.ln, o.srv, o.srvDone = nil, nil, nil
+	o.mu.Unlock()
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// disable 停止代理并恢复官方飞牛影视 socket（幂等）
+func (o *onlineVideo) disable() error {
+	o.mu.Lock()
+	running := o.running
+	target, upstream := o.target, o.upstream
+	o.mu.Unlock()
+	if running {
+		o.stopListener()
+	}
+	o.mu.Lock()
+	o.running = false
+	o.mu.Unlock()
+	if omIsSocket(target) && omDialProbe(target, 500*time.Millisecond) {
+		if omIsSocket(upstream) {
+			return fmt.Errorf("%s 已被其它进程占用，未恢复上游（请重启飞牛影视后再试）", target)
+		}
+		return nil
+	}
+	if omIsSocket(target) {
+		_ = os.Remove(target)
+	}
+	if omIsSocket(upstream) {
+		if err := os.Rename(upstream, target); err != nil {
+			return fmt.Errorf("恢复飞牛影视 socket 失败：%v", err)
+		}
+	}
+	log.Printf("在线视频：已停止代理并恢复飞牛影视 socket")
+	return nil
+}
+
+// watchdog 守护：开启但未运行则重试接管；已运行则确认 target 仍是本代理
+func (o *onlineVideo) watchdog() {
+	t := time.NewTicker(12 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		o.watchOnce()
+	}
+}
+
+func (o *onlineVideo) watchOnce() {
+	o.mu.Lock()
+	enabled := o.cfg.Enabled
+	running := o.running
+	target := o.target
+	o.mu.Unlock()
+	if !enabled {
+		return
+	}
+	if !running {
+		_ = o.enable()
+		return
+	}
+	if !omIsSocket(target) || !ovSelfHealth(target) {
+		go o.retakeover()
+	}
+}
+
+// retakeover 官方影视重启后在原路径重建 socket 时自动重新接管
+func (o *onlineVideo) retakeover() {
+	o.stopListener()
+	o.mu.Lock()
+	o.running = false
+	o.mu.Unlock()
+	target, upstream := o.target, o.upstream
+	if omIsSocket(upstream) && !omDialProbe(upstream, 500*time.Millisecond) {
+		_ = os.Remove(upstream)
+	}
+	if omIsSocket(target) && omDialProbe(target, 500*time.Millisecond) && !omIsSocket(upstream) {
+		_ = os.Rename(target, upstream)
+	}
+	if err := o.enable(); err != nil {
+		o.mu.Lock()
+		o.errMsg = err.Error()
+		o.mu.Unlock()
+		log.Printf("在线视频：自动重新接管失败：%v", err)
+	}
+}
+
+// ovSelfHealth target 是否为本代理
+func ovSelfHealth(path string) bool {
+	cli := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 600 * time.Millisecond}
+			return d.DialContext(ctx, "unix", path)
+		},
+	}, Timeout: 1200 * time.Millisecond}
+	resp, err := cli.Get("http://localhost/_xbox/online-video/healthz")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+	return resp.StatusCode == 200 && strings.Contains(string(b), "xbox-online-video")
+}
+
+// onlineVideoShutdown 进程退出时恢复官方 socket
+func onlineVideoShutdown() {
+	defer func() { _ = recover() }()
+	ov.mu.Lock()
+	running := ov.running
+	o := ov
+	ov.mu.Unlock()
+	if !running {
+		return
+	}
+	_ = o.disable()
+}
+
+// ---------- X-Box 面板 API ----------
+
+// ovStatusView 状态快照
+func (o *onlineVideo) statusView() map[string]any {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	cfg := o.cfg
+	cfg.Sources = append([]ovSource(nil), o.cfg.Sources...)
+	targetOK := omIsSocket(o.target)
+	upOK := omIsSocket(o.upstream)
+	role := "未接管"
+	if o.running {
+		role = "已接管飞牛影视"
+	} else if targetOK && !upOK {
+		role = "未接管（官方直连）"
+	} else if upOK && !o.running {
+		role = "需重新接管"
+	}
+	return map[string]any{
+		"running":    o.running,
+		"enabled":    cfg.Enabled,
+		"role":       role,
+		"error":      o.errMsg,
+		"target":     o.target,
+		"upstream":   o.upstream,
+		"targetOk":   targetOK,
+		"upstreamOk": upOK,
+		"startedAt":  o.startAt,
+		"config":     cfg,
+		"stats":      o.stats,
+		"titles":     len(o.titles),
+	}
+}
+
+// handleOnlineVideoStatus GET /api/online-video/status
+func (s *Server) handleOnlineVideoStatus(w http.ResponseWriter, r *http.Request) {
+	ok(w, ov.statusView())
+}
+
+// handleOnlineVideoConfig POST /api/online-video/config
+func (s *Server) handleOnlineVideoConfig(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		fail(w, 400, "读取请求失败")
+		return
+	}
+	var in struct {
+		OnlineFirst   *bool      `json:"onlineFirst"`
+		MaxPerKeyword *int       `json:"maxPerKeyword"`
+		TimeoutS      *int       `json:"timeoutS"`
+		FilterJunk    *bool      `json:"filterJunk"`
+		Sources       []ovSource `json:"sources"`
+	}
+	if json.Unmarshal(body, &in) != nil {
+		fail(w, 400, "参数格式错误")
+		return
+	}
+	ov.mu.Lock()
+	prev := ov.cfg
+	cfg := ov.cfg
+	if in.OnlineFirst != nil {
+		cfg.OnlineFirst = *in.OnlineFirst
+	}
+	if in.MaxPerKeyword != nil {
+		cfg.MaxPerKeyword = *in.MaxPerKeyword
+	}
+	if in.TimeoutS != nil {
+		cfg.TimeoutS = *in.TimeoutS
+	}
+	if in.FilterJunk != nil {
+		cfg.FilterJunk = *in.FilterJunk
+	}
+	if in.Sources != nil {
+		cfg.Sources = in.Sources
+	}
+	cfg = ovNormalizeConfig(cfg)
+	cfg.Enabled = prev.Enabled
+	ov.cfg = cfg
+	ov.saveConfigLocked()
+	ov.mu.Unlock()
+	ok(w, ov.statusView())
+}
+
+// handleOnlineVideoEnable POST /api/online-video/enable
+func (s *Server) handleOnlineVideoEnable(w http.ResponseWriter, r *http.Request) {
+	ov.mu.Lock()
+	ov.cfg.Enabled = true
+	ov.saveConfigLocked()
+	ov.mu.Unlock()
+	if err := ov.enable(); err != nil {
+		ov.mu.Lock()
+		ov.errMsg = err.Error()
+		ov.mu.Unlock()
+		fail(w, 500, err.Error())
+		return
+	}
+	ok(w, ov.statusView())
+}
+
+// handleOnlineVideoDisable POST /api/online-video/disable
+func (s *Server) handleOnlineVideoDisable(w http.ResponseWriter, r *http.Request) {
+	ov.mu.Lock()
+	ov.cfg.Enabled = false
+	ov.saveConfigLocked()
+	ov.mu.Unlock()
+	if err := ov.disable(); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	ok(w, ov.statusView())
+}
+
+// handleOnlineVideoSearch GET /api/online-video/search?q=xxx（面板搜索测试）
+func (s *Server) handleOnlineVideoSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		fail(w, 400, "请输入搜索关键词")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	titles := ov.searchOnline(ctx, q)
+	items := make([]map[string]any, 0, len(titles))
+	for _, t := range titles {
+		items = append(items, map[string]any{
+			"guid": ovTitleGUID(t.SourceID, t.VodID), "title": t.Name, "source": t.SourceID,
+			"sourceName": t.SourceName, "type": t.Type, "year": t.Year, "area": t.Area,
+			"remarks": t.Remarks, "episodes": ovMaxEpisodes(t), "lines": len(t.Lines),
+		})
+	}
+	ok(w, map[string]any{"items": items, "count": len(items), "q": q})
+}
+
+// ovResetForTest 重置全局管理器（测试用）
+func ovResetForTest() {
+	ov.mu.Lock()
+	defer ov.mu.Unlock()
+	ov.cfg = ovDefaultConfig()
+	ov.running = false
+	ov.errMsg = ""
+	ov.stats = ovStats{}
+	ov.titles = map[string]*ovTitle{}
+	ov.titleOrder = nil
+	ov.dataDir = ""
+	ov.upstreamCli = nil
+	ov.ln, ov.srv, ov.srvDone = nil, nil, nil
+	ov.searchHook = nil
+}

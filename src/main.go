@@ -37,7 +37,7 @@ import (
 var indexHTML []byte
 
 const (
-	version = "1.3.145"
+	version = "1.3.146"
 	// 面板监听策略：生产形态只监听 fnOS 统一网关 unix socket（XBOX_SOCKET），
 	// 登录态由网关注入；不监听任何 TCP 端口。仅 XBOX_DEV=1 时开 127.0.0.1 回环
 	// 端口供本地开发/自动化测试。请勿改为 ":8899" 通配绑定。
@@ -75,6 +75,8 @@ func main() {
 	initSignin(dataDir)
 	// 在线音乐：让飞牛音乐播放器接入在线音乐（v1.3.144）
 	omInit(dataDir)
+	// 在线视频：给飞牛影视增加在线影视扩展（可逆接管 trim_media.sock，v1.3.146）
+	ovInit(dataDir)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/overview", srv.handleOverview)
@@ -170,6 +172,12 @@ func main() {
 	mux.HandleFunc("GET /api/online/search", srv.handleOnlineSearch)
 	mux.HandleFunc("GET /api/online/stream", srv.handleOnlineStream)
 	mux.HandleFunc("POST /api/online/download", srv.handleOnlineDownload)
+	// 在线视频板块：可逆接管飞牛影视 socket，注入在线影视资源（在线在前、本地媒体库往后排）
+	mux.HandleFunc("GET /api/online-video/status", srv.handleOnlineVideoStatus)
+	mux.HandleFunc("POST /api/online-video/config", srv.handleOnlineVideoConfig)
+	mux.HandleFunc("POST /api/online-video/enable", srv.handleOnlineVideoEnable)
+	mux.HandleFunc("POST /api/online-video/disable", srv.handleOnlineVideoDisable)
+	mux.HandleFunc("GET /api/online-video/search", srv.handleOnlineVideoSearch)
 	mux.HandleFunc("GET /api/speedtest/status", handleSpeedtestStatus)
 	mux.HandleFunc("POST /api/speedtest/start", handleSpeedtestStart)
 	mux.HandleFunc("POST /api/speedtest/stop", handleSpeedtestStop)
