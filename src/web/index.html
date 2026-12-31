@@ -4350,6 +4350,25 @@ function dlMRenderResults(j){
         '<td><button class="btn btn-primary btn-sm" onclick=\'dlMusicDL(' + JSON.stringify({source:'kuwo', rid: String(k.rid), name: String(k.name), artist: String(k.artist)}).replace(/'/g, "\\'") + ')\'>下载</button></td></tr>').join('') +
       '</tbody></table></div></div>';
   }
+  // 免费源区块：Mitu（聚合酷我 320k）/ Audius / Jamendo，均已实测可取到真实 mp3
+  const free = j.free || [];
+  if(free.length){
+    const srcName = {mitu:'Mitu 聚合', audius:'Audius', jamendo:'Jamendo'};
+    const groups = {};
+    free.forEach(it => { (groups[it.source] = groups[it.source] || []).push(it); });
+    Object.keys(groups).forEach(src => {
+      const list = groups[src];
+      html += '<div class="card" style="margin-top:12px"><h3>' + esc(srcName[src] || src) +
+        ' · 免费源<span class="h-action" style="font-size:11px;font-weight:normal;color:var(--text3)">已验证直链可用，点击直接下载</span></h3>' +
+        '<div class="tblwrap"><table class="tbl"><thead><tr><th>歌曲</th><th style="width:22%">歌手</th><th style="width:10%">时长</th><th style="width:10%">码率</th><th style="width:12%"></th></tr></thead><tbody>' +
+        list.map(k => '<tr><td style="max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(k.name) + '</td>' +
+          '<td style="max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(k.artist || '') + '</td>' +
+          '<td>' + fmtDur(k.durMs) + '</td>' +
+          '<td>' + (k.quality ? (k.quality + 'k') : '—') + '</td>' +
+          '<td><button class="btn btn-primary btn-sm" onclick=\'dlMusicDL(' + JSON.stringify({source: String(k.source), url: String(k.url), name: String(k.name), artist: String(k.artist || '')}).replace(/'/g, "\\'") + ')\'>下载</button></td></tr>').join('') +
+        '</tbody></table></div></div>';
+    });
+  }
   // BT 兜底：磁力结果（酷我/网易云都拿不到完整曲时走这个通道）
   const bt = j.bt || [];
   if(bt.length){

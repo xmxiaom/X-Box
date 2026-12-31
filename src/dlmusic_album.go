@@ -615,6 +615,12 @@ func dlMusPickAlbumTrack(ctx context.Context, s DlAlbumSong, albumArtist string)
 	run(func() []dlAlbumCand { return dlAlbumCandsFromJbsou(ctx, s, base, artist) })
 	run(func() []dlAlbumCand { return dlAlbumCandsFromNetease(ctx, s, base, artist) })
 	run(func() []dlAlbumCand { return dlAlbumCandsFromMigu(ctx, s, base, artist) })
+	// v1.3.143 新增免费源（均实测能取到真实音频字节，非占位片段）：
+	//   mitu    —— 聚合酷我曲库 320k，中文覆盖好（实测 3/3 命中）
+	//   audius / jamendo —— 英文/电子/独立音乐补源
+	run(func() []dlAlbumCand { return dlAlbumCandsFromMitu(ctx, s, base, artist) })
+	run(func() []dlAlbumCand { return dlAlbumCandsFromAudius(ctx, s, base, artist) })
+	run(func() []dlAlbumCand { return dlAlbumCandsFromJamendo(ctx, s, base, artist) })
 	wg.Wait()
 	if len(all) == 0 {
 		return dlAlbumPick{}, false

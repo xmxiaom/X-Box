@@ -84,12 +84,12 @@ func (s *Server) handleDlSearchLast(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDlConfigGet(w http.ResponseWriter, r *http.Request) {
 	cfg := loadDlConfig()
 	ok(w, map[string]any{
-		"videoDir": cfg.VideoDir,
-		"musicDir": cfg.MusicDir,
+		"videoDir":       cfg.VideoDir,
+		"musicDir":       cfg.MusicDir,
 		"musicFullAlbum": cfg.MusicFullAlbum,
-		"maxTasks": cfg.MaxTasks,
-		"maxConns": cfg.MaxConns,
-		"pipeline": cfg.Pipeline,
+		"maxTasks":       cfg.MaxTasks,
+		"maxConns":       cfg.MaxConns,
+		"pipeline":       cfg.Pipeline,
 		"limits": map[string]int{
 			"maxTasksHi":  btMaxTasks,
 			"maxConnsHi":  btMaxConnsCap,
@@ -165,12 +165,12 @@ func (s *Server) handleDlConfigSave(w http.ResponseWriter, r *http.Request) {
 	cfg = loadDlConfig()
 	btApplyTune(cfg) // 立即生效（下一次入队也读同一份）
 	ok(w, map[string]any{
-		"videoDir": cfg.VideoDir,
-		"musicDir": cfg.MusicDir,
+		"videoDir":       cfg.VideoDir,
+		"musicDir":       cfg.MusicDir,
 		"musicFullAlbum": cfg.MusicFullAlbum,
-		"maxTasks": cfg.MaxTasks,
-		"maxConns": cfg.MaxConns,
-		"pipeline": cfg.Pipeline,
+		"maxTasks":       cfg.MaxTasks,
+		"maxConns":       cfg.MaxConns,
+		"pipeline":       cfg.Pipeline,
 		"limits": map[string]int{
 			"maxTasksHi":  btMaxTasks,
 			"maxConnsHi":  btMaxConnsCap,
@@ -585,11 +585,13 @@ func (s *Server) handleDlMusicSearch(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, "搜索失败："+err.Error())
 		return
 	}
-	// 酷我有声源（免登录直链库）与 BT 兜底并行不阻塞
+	// 酷我有声源（免登录直链库）、免费源聚合（Mitu/Audius/Jamendo）、BT 兜底
+	// 并行不阻塞。任一源失败只影响自己那一块，绝不让整个搜索报错。
 	var kwItems []DlKwItem
 	var btItems []DlItem
+	var freeItems []dlMusicFreeItem
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		defer func() { recover() }()
@@ -599,6 +601,14 @@ func (s *Server) handleDlMusicSearch(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			kwItems = list
 		}
+	}()
+	go func() {
+		defer wg.Done()
+		defer func() { recover() }()
+		// Mitu 需逐条解析直链，预算放宽到 15s；单源失败由其自身兜住
+		ctx2, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		freeItems = dlAllFreeSearch(ctx2, q, page)
 	}()
 	go func() {
 		defer wg.Done()
@@ -615,6 +625,7 @@ func (s *Server) handleDlMusicSearch(w http.ResponseWriter, r *http.Request) {
 		"page":  page,
 		"dir":   dlMusMusicDir(cfg),
 		"kw":    kwItems,
+		"free":  freeItems,
 		"bt":    btItems,
 		"q":     q,
 	}
@@ -677,9 +688,10 @@ func (s *Server) handleDlMusicStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Source string `json:"source"` // 空默认 netease；"kuwo" 走酷我直链
+		Source string `json:"source"` // 空默认 netease；kuwo 走酷我协议；mitu/audius/jamendo/direct 走直链
 		ID     int64  `json:"id"`
 		Rid    string `json:"rid"` // 酷我 MUSIC_xxx
+		URL    string `json:"url"` // 免费源的完整音频直链
 		Name   string `json:"name"`
 		Artist string `json:"artist"`
 	}
@@ -696,6 +708,18 @@ func (s *Server) handleDlMusicStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req = dlMusReq{Source: "kuwo", Kw: DlKwItem{Rid: rid, Name: in.Name, Artist: in.Artist}, Name: in.Name, Artist: in.Artist}
+	case "mitu", "audius", "jamendo", "direct":
+		// 免费源在前端已拿到可用直链，直接按直链建任务（复用断点续传/暂停/取消）
+		u := strings.TrimSpace(in.URL)
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			fail(w, 400, "缺少有效的音频直链")
+			return
+		}
+		req = dlMusReq{
+			Source: "direct", URL: u,
+			Kw:   DlKwItem{Name: in.Name, Artist: in.Artist},
+			Name: in.Name, Artist: in.Artist,
+		}
 	default:
 		if in.ID <= 0 {
 			fail(w, 400, "缺少歌曲信息")
