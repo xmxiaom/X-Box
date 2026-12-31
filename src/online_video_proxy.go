@@ -75,7 +75,7 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(p, "/v/api/v1/mdb/"):
 		// App/Web 打开媒体库前的库存在校验
 		guid := strings.TrimSpace(strings.TrimPrefix(p, "/v/api/v1/mdb/"))
-		if guid == ovLibGUID || strings.HasPrefix(guid, ovCatPrefix) {
+		if ovIsLibGUIDValue(guid) {
 			o.ovHandleMdbDetail(w, r, guid)
 		} else {
 			o.forward(w, r, nil)
@@ -122,7 +122,7 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		guid := strings.TrimPrefix(p, "/v/api/v1/item/")
 		if ovIsOnlineGUID(guid) {
 			o.handleItem(w, r, guid)
-		} else if guid == ovLibGUID || strings.HasPrefix(guid, ovCatPrefix) {
+		} else if ovIsLibGUIDValue(guid) {
 			o.ovHandleLibItem(w, r, guid)
 		} else {
 			o.forward(w, r, nil)

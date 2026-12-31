@@ -1878,7 +1878,7 @@ function ovideoRender(){
     : (st.error ? '<span class="badge" style="background:var(--warn-light);color:#8a5d00">未接管（有错误）</span>'
                 : '<span class="badge badge-gray">未接管</span>');
   let h = '';
-  h += '<div class="proxy-hint">在线视频原理：借鉴 fnmedia-ext 的可逆代理思路，不修改飞牛影视、不写官方数据库，安全接管飞牛影视的本地接口（可随时「停止并恢复」回到官方直连）。开启后：① 飞牛影视<b>媒体库首页会出现「📡 在线影视」库</b>（含最新更新 / 电影 / 电视剧 / 综艺 / 动漫 / 纪录片分类，在线影视库排在本地媒体库前面，本地库往后排）；② 在飞牛影视里搜索影片时，在线资源排在前面（带【在线】标记）。点【在线】影片可直接播放（HLS 代理，支持拖动进度与选集）。停止接管或卸载 X-Box 后，飞牛影视立即恢复本地媒体库原样。</div>';
+  h += '<div class="proxy-hint">在线视频原理：借鉴 fnmedia-ext / fnmedia-ext-turbo 的可逆代理思路，不修改飞牛影视、不写官方数据库，安全接管飞牛影视的本地接口（可随时「停止并恢复」回到官方直连）。开启后：① 飞牛影视<b>媒体库首页会出现「📡 在线影视」库</b>（含最新更新 / 电影 / 电视剧 / 综艺 / 动漫 / 纪录片 6 个分类）与<b>四个海量库</b>（🎞 海量电影 / 📺 海量剧集 / 🌸 海量动漫 / 🎤 海量综艺，内按动作片、喜剧片、国产剧等细分类海量翻页，片量数千部），虚拟库排在本地媒体库前面，本地库往后排；② 在飞牛影视里搜索影片时，在线资源按相关度排在前面（带【在线】标记）。点【在线】影片可直接播放（HLS 代理，支持拖动进度与选集）。停止接管或卸载 X-Box 后，飞牛影视立即恢复本地媒体库原样。</div>';
 
   h += '<div class="card" style="margin-bottom:12px"><h3>飞牛影视接入 ' + badge +
     '<span class="h-action"><button class="btn btn-sm" onclick="ovideoLoadStatus()">刷新状态</button> ' +
@@ -1904,7 +1904,8 @@ function ovideoRender(){
   h += '</div>';
 
   h += '<div class="card" style="margin-bottom:12px"><h3>排序与搜索设置</h3><div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-size:12px">' +
-    '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-lib" ' + (cfg.libraryEnabled !== false ? 'checked' : '') + '> 扩展影视库（媒体库显示「📡 在线影视」）</label>' +
+    '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-lib" ' + (cfg.libraryEnabled !== false ? 'checked' : '') + '> 扩展影视库（媒体库显示「📡 在线影视」6 个分类）</label>' +
+    '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-huge" ' + (cfg.hugeLibraryEnabled !== false ? 'checked' : '') + '> 扩展海量库（🎞海量电影 / 📺海量剧集 / 🌸海量动漫 / 🎤海量综艺）</label>' +
     '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-libfirst" ' + (cfg.libraryFirst !== false ? 'checked' : '') + '> 在线影视库排在本地媒体库前面</label>' +
     '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-first" ' + (cfg.onlineFirst ? 'checked' : '') + '> 搜索结果里在线排在前面</label>' +
     '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-junk" ' + (cfg.filterJunk ? 'checked' : '') + '> 过滤预告 / 解说 / 花絮</label>' +
@@ -1948,7 +1949,7 @@ function ovideoRender(){
   } else if(ovSearchQ && !ovSearchBusy){
     h += '<div style="font-size:12px;color:var(--text3)">没有匹配结果，换个关键词或添加更多资源站试试。</div>';
   }
-  h += '<div style="font-size:11px;color:var(--text3);margin-top:6px">开启接管后，在飞牛影视里：① 首页「媒体库」会多出「📡 在线影视」（本地媒体库往后排）；② 搜索同一片名时带【在线】的结果排在前面，点击即可播放。修改影视库开关后重新进入飞牛影视媒体库页面即可生效。</div></div>';
+  h += '<div style="font-size:11px;color:var(--text3);margin-top:6px">开启接管后，在飞牛影视里：① 首页「媒体库」会多出「📡 在线影视」与「🎞 海量电影 / 📺 海量剧集 / 🌸 海量动漫 / 🎤 海量综艺」四个海量库（均排在本地媒体库前面）；② 搜索同一片名时按相关度排序、带【在线】的结果排在前面，点击即可播放。修改影视库开关后重新进入飞牛影视媒体库页面即可生效。</div></div>';
   pane.innerHTML = h;
 }
 
@@ -1987,6 +1988,7 @@ async function ovideoSaveCfg(){
   ovSyncSrcFromDom();
   const first = document.getElementById('ov-first');
   const libEl = document.getElementById('ov-lib');
+  const hugeEl = document.getElementById('ov-huge');
   const libFirstEl = document.getElementById('ov-libfirst');
   const junk = document.getElementById('ov-junk');
   const maxEl = document.getElementById('ov-max');
@@ -1994,6 +1996,7 @@ async function ovideoSaveCfg(){
   const body = {
     onlineFirst: !!(first && first.checked),
     libraryEnabled: !!(libEl && libEl.checked),
+    hugeLibraryEnabled: !!(hugeEl && hugeEl.checked),
     libraryFirst: !!(libFirstEl && libFirstEl.checked),
     filterJunk: !!(junk && junk.checked),
     maxPerKeyword: parseInt(maxEl ? maxEl.value : '12', 10) || 12,

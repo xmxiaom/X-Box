@@ -36,30 +36,33 @@ const (
 	ovDefaultUpstream = "/var/run/trim_media_upstream.sock"
 	ovConfigFile      = "online-video.json"
 	ovTitlesFile      = "online-video-titles.json"
-	ovMaxTitles       = 600
+	ovMaxTitles       = 3000
 	ovDefaultLimit    = 12
 	ovDefaultTimeout  = 6
 )
 
 // ovSource 一个苹果 CMS 资源站
 type ovSource struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	API     string `json:"api"`
-	Enabled bool   `json:"enabled"`
-	Builtin bool   `json:"builtin,omitempty"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	API      string `json:"api"`
+	Enabled  bool   `json:"enabled"`
+	Builtin  bool   `json:"builtin,omitempty"`
+	Priority int    `json:"priority,omitempty"` // 源质量权重（越大越优先，仅供展示/排序参考）
 }
 
 // ovConfig 在线视频配置（${XBOX_DATA}/online-video.json）
 type ovConfig struct {
-	Enabled        bool       `json:"enabled"`        // 启动时自动接管
-	OnlineFirst    bool       `json:"onlineFirst"`    // 搜索结果里在线排在本地前面（默认开）
-	LibraryEnabled bool       `json:"libraryEnabled"` // 在飞牛影视媒体库里增加「📡在线影视」虚拟库（默认开）
-	LibraryFirst   bool       `json:"libraryFirst"`   // 虚拟库排最前（本地媒体库往后排，默认开）
-	MaxPerKeyword  int        `json:"maxPerKeyword"`  // 每个关键词最多注入多少条在线结果
-	TimeoutS       int        `json:"timeoutS"`       // 等待资源站搜索的最长秒数
-	FilterJunk     bool       `json:"filterJunk"`     // 过滤预告/解说/花絮等噪音
-	Sources        []ovSource `json:"sources"`
+	Enabled            bool       `json:"enabled"`            // 启动时自动接管
+	OnlineFirst        bool       `json:"onlineFirst"`        // 搜索结果里在线排在本地前面（默认开）
+	LibraryEnabled     bool       `json:"libraryEnabled"`     // 在飞牛影视媒体库里增加「📡在线影视」分类库（默认开）
+	HugeLibraryEnabled bool       `json:"hugeLibraryEnabled"` // 额外增加海量四库：海量电影/剧集/动漫/综艺（默认开）
+	LibraryFirst       bool       `json:"libraryFirst"`       // 虚拟库排最前（本地媒体库往后排，默认开）
+	MaxPerKeyword      int        `json:"maxPerKeyword"`      // 每个关键词最多注入多少条在线结果
+	TimeoutS           int        `json:"timeoutS"`           // 等待资源站搜索的最长秒数
+	FilterJunk         bool       `json:"filterJunk"`         // 过滤预告/解说/花絮等噪音
+	SourcesRev         int        `json:"sourcesRev,omitempty"`
+	Sources            []ovSource `json:"sources"`
 }
 
 // ovStats 运行统计
@@ -130,29 +133,109 @@ func ovInit(dataDir string) {
 	}()
 }
 
-// ovDefaultSources 内置资源站（2026-12 实测可访问的苹果 CMS 公共接口；可停用/删除/自定义）
+// ovSourcesRev 内置资源站清单版本：升级清单/接口镜像时递增。
+// loadConfig 发现旧版本配置时把内置源迁移到新清单（修复失效域名、补充可用源），
+// 用户自行添加的自定义源原样保留。
+const ovSourcesRev = 2
+
+// ovDefaultSources 内置资源站（2027-01 实测可用的苹果 CMS 公共接口；可停用/删除/自定义）。
+// 参考 fnmedia-ext-turbo 的实测清单：旧域名(bfzyapi/cj.lziapi/cj.ffzyapi…)已被墙/失效，
+// 改用同源镜像 lzizy2 / api.ffzyapi / bfzy5 / dyttzy / hongniuzy3，并补充 bdzy / 1080 / uku。
+// 顺序即搜索/合并的优先级（越靠前越优先）。
 func ovDefaultSources() []ovSource {
 	return []ovSource{
-		{ID: "baofeng", Name: "暴风资源", API: "https://bfzyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
-		{ID: "360zy", Name: "360资源", API: "https://360zy.com/api.php/provide/vod/at/json", Enabled: true, Builtin: true},
-		{ID: "hongniu", Name: "红牛资源", API: "https://www.hongniuzy2.com/api.php/provide/vod/at/json", Enabled: true, Builtin: true},
-		{ID: "jisu", Name: "极速资源", API: "https://jszyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
-		{ID: "liangzi", Name: "量子资源", API: "https://cj.lziapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
-		{ID: "feifan", Name: "非凡资源", API: "https://cj.ffzyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
+		{ID: "liangzi", Name: "量子资源", API: "https://lzizy2.com/api.php/provide/vod/", Enabled: true, Builtin: true, Priority: 95},
+		{ID: "360zy", Name: "360资源", API: "https://360zy.com/api.php/provide/vod/at/json", Enabled: true, Builtin: true, Priority: 90},
+		{ID: "feifan", Name: "非凡资源", API: "https://api.ffzyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true, Priority: 85},
+		{ID: "hongniu", Name: "红牛资源", API: "https://hongniuzy3.com/api.php/provide/vod/", Enabled: true, Builtin: true, Priority: 80},
+		{ID: "dytt", Name: "电影天堂", API: "https://dyttzy.tv/api.php/provide/vod/", Enabled: true, Builtin: true, Priority: 75},
+		{ID: "jisu", Name: "极速资源", API: "https://jszyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true, Priority: 70},
+		{ID: "bdzy", Name: "百度资源", API: "https://api.apibdzy.com/api.php/provide/vod/", Enabled: true, Builtin: true, Priority: 65},
+		{ID: "1080", Name: "1080资源", API: "https://api.1080zyku.com/inc/apijson.php", Enabled: true, Builtin: true, Priority: 60},
+		{ID: "uku", Name: "优酷资源", API: "https://api.ukuapi.com/api.php/provide/vod/", Enabled: true, Builtin: true, Priority: 55},
+		// 以下镜像在部分宽带下偶发超时，默认不启用（可在面板启用后测试）
+		{ID: "modu", Name: "魔都资源", API: "https://mdzyapi.com/api.php/provide/vod/", Enabled: false, Builtin: true, Priority: 50},
+		{ID: "baofeng", Name: "暴风资源", API: "https://bfzy5.tv/api.php/provide/vod/", Enabled: false, Builtin: true, Priority: 45},
 	}
+}
+
+// ovOldBuiltinAPIs 旧版内置源地址（迁移时用于识别“用户没改过的旧内置源”）
+var ovOldBuiltinAPIs = map[string]string{
+	"baofeng": "https://bfzyapi.com/api.php/provide/vod/",
+	"360zy":   "https://360zy.com/api.php/provide/vod/at/json",
+	"hongniu": "https://www.hongniuzy2.com/api.php/provide/vod/at/json",
+	"jisu":    "https://jszyapi.com/api.php/provide/vod/",
+	"liangzi": "https://cj.lziapi.com/api.php/provide/vod/",
+	"feifan":  "https://cj.ffzyapi.com/api.php/provide/vod/",
+}
+
+// ovMigrateSources 把旧版内置源迁移到新内置清单：
+//   - 旧内置源（内置标记或地址等于旧默认地址）→ 换成新定义（新镜像/新优先级）；
+//   - 已下线且新清单里没有的旧内置源 → 丢弃；
+//   - 用户自定义源（builtin=false 且地址不是旧内置默认）→ 原样保留；
+//   - 新清单里缺失的内置源 → 追加。
+func ovMigrateSources(old []ovSource) []ovSource {
+	defs := ovDefaultSources()
+	defByID := map[string]ovSource{}
+	for _, d := range defs {
+		defByID[d.ID] = d
+	}
+	used := map[string]bool{}
+	out := make([]ovSource, 0, len(defs)+len(old))
+	for _, s := range old {
+		s.ID = strings.TrimSpace(s.ID)
+		s.API = strings.TrimSpace(s.API)
+		if d, ok := defByID[s.ID]; ok {
+			oldAPI, wasBuiltin := ovOldBuiltinAPIs[s.ID]
+			if s.Builtin || (wasBuiltin && s.API == oldAPI) || s.API == d.API {
+				if used[s.ID] {
+					continue
+				}
+				nd := d
+				// 用户曾手动停用的旧内置源保持停用；新补充的源按默认开启
+				if wasBuiltin && !s.Enabled {
+					nd.Enabled = false
+				}
+				out = append(out, nd)
+				used[s.ID] = true
+				continue
+			}
+			// 同 ID 但用户改成了自己的地址：保留自定义定义，避免覆盖用户配置
+			if !used[s.ID] {
+				out = append(out, s)
+				used[s.ID] = true
+			}
+			continue
+		}
+		if s.Builtin {
+			continue // 已下线的旧内置源
+		}
+		if s.ID == "" || s.API == "" {
+			continue
+		}
+		out = append(out, s)
+	}
+	for _, d := range defs {
+		if !used[d.ID] {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // ovDefaultConfig 默认配置
 func ovDefaultConfig() ovConfig {
 	return ovConfig{
-		Enabled:        false,
-		OnlineFirst:    true,
-		LibraryEnabled: true,
-		LibraryFirst:   true,
-		MaxPerKeyword:  ovDefaultLimit,
-		TimeoutS:       ovDefaultTimeout,
-		FilterJunk:     true,
-		Sources:        ovDefaultSources(),
+		Enabled:            false,
+		OnlineFirst:        true,
+		LibraryEnabled:     true,
+		HugeLibraryEnabled: true,
+		LibraryFirst:       true,
+		MaxPerKeyword:      ovDefaultLimit,
+		TimeoutS:           ovDefaultTimeout,
+		FilterJunk:         true,
+		SourcesRev:         ovSourcesRev,
+		Sources:            ovDefaultSources(),
 	}
 }
 
@@ -211,6 +294,9 @@ func (o *onlineVideo) loadConfig() {
 		if _, ok := raw["libraryEnabled"]; !ok {
 			c.LibraryEnabled = true
 		}
+		if _, ok := raw["hugeLibraryEnabled"]; !ok {
+			c.HugeLibraryEnabled = true
+		}
 		if _, ok := raw["libraryFirst"]; !ok {
 			c.LibraryFirst = true
 		}
@@ -220,8 +306,18 @@ func (o *onlineVideo) loadConfig() {
 		if _, ok := raw["onlineFirst"]; !ok {
 			c.OnlineFirst = true
 		}
+		migrated := false
+		if c.SourcesRev < ovSourcesRev {
+			c.Sources = ovMigrateSources(c.Sources)
+			c.SourcesRev = ovSourcesRev
+			migrated = true
+		}
+		nc := ovNormalizeConfig(c)
 		o.mu.Lock()
-		o.cfg = ovNormalizeConfig(c)
+		o.cfg = nc
+		if migrated {
+			o.saveConfigLocked()
+		}
 		o.mu.Unlock()
 	}
 }
@@ -410,8 +506,50 @@ func ovIsJunk(t *ovTitle) bool {
 	return false
 }
 
-// searchOnline 并发搜索所有启用的资源站（最多等待 TimeoutS 秒返回已到达结果）。
-// 结果按「相关性降序 → 资源站顺序」排序，按影片名去重，并写入缓存。
+// ovRelevanceRank 搜索相关度分级（对齐 fnmedia-ext-turbo 的相关度排序）：
+// 原样同名 5 ＞ 规范化同名 4 ＞ 前缀 3 ＞ 包含 2 ＞ 多词全含 1 ＞ 无关 0
+func ovRelevanceRank(name, q string) int {
+	nq := ovNormName(q)
+	nn := ovNormName(name)
+	if nq == "" || nn == "" {
+		return 0
+	}
+	if strings.TrimSpace(name) == strings.TrimSpace(q) {
+		return 5
+	}
+	if nn == nq {
+		return 4
+	}
+	if strings.HasPrefix(nn, nq) {
+		return 3
+	}
+	if strings.Contains(nn, nq) {
+		return 2
+	}
+	tokens := ovTokenize(q)
+	if len(tokens) > 1 {
+		all := true
+		low := strings.ToLower(name)
+		for _, tk := range tokens {
+			ntk := ovNormName(tk)
+			if ntk == "" {
+				continue
+			}
+			if !strings.Contains(nn, ntk) && !strings.Contains(low, tk) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return 1
+		}
+	}
+	return 0
+}
+
+// searchOnline 并发搜索所有启用的资源站（最多等待 TimeoutS 秒；够即返回，不等慢/死源）。
+// 结果按「相关度降序 → 命中关键词数 → 资源站顺序」排序，按影片名去重，并写入缓存。
+// 无相关结果时保留源站原始排序；有相关结果时丢弃完全无关的条目（防止源站模糊匹配挤占结果）。
 func (o *onlineVideo) searchOnline(ctx context.Context, q string) []*ovTitle {
 	q = strings.TrimSpace(q)
 	if q == "" {
@@ -430,56 +568,109 @@ func (o *onlineVideo) searchOnline(ctx context.Context, q string) []*ovTitle {
 	if len(enabled) == 0 {
 		return nil
 	}
-	type res struct {
+	type srcRes struct {
 		idx   int
 		items []*ovTitle
 	}
-	results := make([][]*ovTitle, len(enabled))
-	done := make(chan int, len(enabled))
+	budget := time.Duration(cfg.TimeoutS) * time.Second
+	ch := make(chan srcRes, len(enabled))
 	for i, src := range enabled {
 		go func(i int, src ovSource) {
-			// 每个源只上报一次完成（panic 也上报，避免拖到超时）
-			defer func() { _ = recover(); done <- i }()
-			sctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutS)*time.Second+2*time.Second)
+			var items []*ovTitle
+			// 每个源只上报一次（panic 也上报，避免收集端等到预算耗尽）
+			defer func() {
+				_ = recover()
+				ch <- srcRes{idx: i, items: items}
+			}()
+			sctx, cancel := context.WithTimeout(ctx, budget+2*time.Second)
 			defer cancel()
-			items, _ := ovSearchSource(sctx, src, q)
-			results[i] = items
+			items, _ = ovSearchSource(sctx, src, q)
 		}(i, src)
 	}
-	timer := time.NewTimer(time.Duration(cfg.TimeoutS) * time.Second)
-	defer timer.Stop()
-	got := 0
+	results := make([][]*ovTitle, len(enabled))
+	got, withItems := 0, 0
+	lastAt := time.Now()
+	quorum := 3
+	if len(enabled) < quorum {
+		quorum = len(enabled)
+	}
+	deadline := time.NewTimer(budget)
+	defer deadline.Stop()
+	tick := time.NewTicker(120 * time.Millisecond)
+	defer tick.Stop()
 collect:
 	for got < len(enabled) {
 		select {
-		case <-done:
+		case r := <-ch:
 			got++
-		case <-timer.C:
+			results[r.idx] = r.items
+			if len(r.items) > 0 {
+				withItems++
+				lastAt = time.Now()
+			}
+			if got >= len(enabled) {
+				break collect
+			}
+			// 软提前返回：已有足够多源给出结果，且 900ms 内没有新结果 → 不再等慢/死源
+			if withItems >= quorum && time.Since(lastAt) > 900*time.Millisecond {
+				break collect
+			}
+		case <-tick.C:
+			if withItems >= quorum && time.Since(lastAt) > 900*time.Millisecond {
+				break collect
+			}
+			// 所有快源都回空：给 1.5s 缓冲后返回，避免死等满整个预算
+			if got >= quorum && withItems == 0 && time.Since(lastAt) > 1500*time.Millisecond {
+				break collect
+			}
+		case <-deadline.C:
 			break collect
 		case <-ctx.Done():
 			break collect
 		}
 	}
-	buckets := results
 	tokens := ovTokenize(q)
 	type cand struct {
 		t     *ovTitle
+		rank  int
 		rel   int
 		order int
 	}
 	var all []cand
-	for i, bucket := range buckets {
-		for _, t := range bucket {
+	for i := 0; i < len(enabled); i++ {
+		for _, t := range results[i] {
 			if t == nil || strings.TrimSpace(t.Name) == "" {
 				continue
 			}
 			if cfg.FilterJunk && ovIsJunk(t) {
 				continue
 			}
-			all = append(all, cand{t: t, rel: ovRelevance(t, tokens), order: i})
+			all = append(all, cand{t: t, rank: ovRelevanceRank(t.Name, q), rel: ovRelevance(t, tokens), order: i})
 		}
 	}
+	if len(all) == 0 {
+		return nil
+	}
+	hasRel := false
+	for _, c := range all {
+		if c.rank > 0 {
+			hasRel = true
+			break
+		}
+	}
+	if hasRel {
+		kept := make([]cand, 0, len(all))
+		for _, c := range all {
+			if c.rank > 0 {
+				kept = append(kept, c)
+			}
+		}
+		all = kept
+	}
 	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].rank != all[j].rank {
+			return all[i].rank > all[j].rank
+		}
 		if all[i].rel != all[j].rel {
 			return all[i].rel > all[j].rel
 		}
@@ -821,13 +1012,14 @@ func (s *Server) handleOnlineVideoConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in struct {
-		OnlineFirst    *bool      `json:"onlineFirst"`
-		LibraryEnabled *bool      `json:"libraryEnabled"`
-		LibraryFirst   *bool      `json:"libraryFirst"`
-		MaxPerKeyword  *int       `json:"maxPerKeyword"`
-		TimeoutS       *int       `json:"timeoutS"`
-		FilterJunk     *bool      `json:"filterJunk"`
-		Sources        []ovSource `json:"sources"`
+		OnlineFirst        *bool      `json:"onlineFirst"`
+		LibraryEnabled     *bool      `json:"libraryEnabled"`
+		HugeLibraryEnabled *bool      `json:"hugeLibraryEnabled"`
+		LibraryFirst       *bool      `json:"libraryFirst"`
+		MaxPerKeyword      *int       `json:"maxPerKeyword"`
+		TimeoutS           *int       `json:"timeoutS"`
+		FilterJunk         *bool      `json:"filterJunk"`
+		Sources            []ovSource `json:"sources"`
 	}
 	if json.Unmarshal(body, &in) != nil {
 		fail(w, 400, "参数格式错误")
@@ -841,6 +1033,9 @@ func (s *Server) handleOnlineVideoConfig(w http.ResponseWriter, r *http.Request)
 	}
 	if in.LibraryEnabled != nil {
 		cfg.LibraryEnabled = *in.LibraryEnabled
+	}
+	if in.HugeLibraryEnabled != nil {
+		cfg.HugeLibraryEnabled = *in.HugeLibraryEnabled
 	}
 	if in.LibraryFirst != nil {
 		cfg.LibraryFirst = *in.LibraryFirst
@@ -862,6 +1057,8 @@ func (s *Server) handleOnlineVideoConfig(w http.ResponseWriter, r *http.Request)
 	ov.cfg = cfg
 	ov.saveConfigLocked()
 	ov.mu.Unlock()
+	// 资源站/过滤配置变化后清空分类索引、分类表与翻页窗口（下次访问按新配置重建）
+	ovClearLibCaches()
 	ok(w, ov.statusView())
 }
 

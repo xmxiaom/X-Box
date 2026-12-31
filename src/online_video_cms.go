@@ -78,20 +78,44 @@ type cmsVod struct {
 	VodPlayURL  string `json:"vod_play_url"`
 }
 
+// cmsInt 兼容苹果 CMS 把数字字段返回成字符串/空串/null 的情况。
+// 实测 360 / 电影天堂 / 百度 / 非凡 等站会返回 "page":"1"、"total":"78311"，
+// 严格 int 反序列化会整包失败（以前表现为这些源「有时候加载不出来」）。
+type cmsInt int
+
+func (c *cmsInt) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	s = strings.Trim(s, `"`)
+	if s == "" || strings.EqualFold(s, "null") {
+		*c = 0
+		return nil
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		*c = cmsInt(n)
+		return nil
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		*c = cmsInt(int(f))
+		return nil
+	}
+	*c = 0
+	return nil
+}
+
 // ovCmsClass 苹果 CMS 分类项（ac=list 返回的 class 数组）
 type ovCmsClass struct {
-	TypeID   int    `json:"type_id"`
-	TypePID  int    `json:"type_pid"`
+	TypeID   cmsInt `json:"type_id"`
+	TypePID  cmsInt `json:"type_pid"`
 	TypeName string `json:"type_name"`
 }
 
 // cmsResp 苹果 CMS 列表响应
 type cmsResp struct {
-	Code      int          `json:"code"`
+	Code      cmsInt       `json:"code"`
 	Msg       string       `json:"msg"`
-	Page      int          `json:"page"`
-	PageCount int          `json:"pagecount"`
-	Total     int          `json:"total"`
+	Page      cmsInt       `json:"page"`
+	PageCount cmsInt       `json:"pagecount"`
+	Total     cmsInt       `json:"total"`
 	List      []cmsVod     `json:"list"`
 	Class     []ovCmsClass `json:"class"`
 }
