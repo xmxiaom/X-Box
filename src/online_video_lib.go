@@ -604,6 +604,36 @@ func (o *onlineVideo) ovHandleLibItem(w http.ResponseWriter, r *http.Request, gu
 	overJSONError(w, "在线媒体库节点不存在")
 }
 
+// ovIsVirtualGUIDValue guid 是否属于本扩展的虚拟库/虚拟影片节点
+func ovIsVirtualGUIDValue(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return false
+	}
+	return v == ovLibGUID || strings.HasPrefix(v, ovCatPrefix) || ovIsOnlineGUID(v)
+}
+
+// ovRequestHasVirtualGUID 请求 query 或 JSON 体里是否指向虚拟库/虚拟影片
+func ovRequestHasVirtualGUID(r *http.Request, body []byte) bool {
+	keys := []string{"ancestor_guid", "parent_guid", "lib_guid", "library_guid", "guid"}
+	for _, k := range keys {
+		if ovIsVirtualGUIDValue(r.URL.Query().Get(k)) {
+			return true
+		}
+	}
+	if len(body) > 0 {
+		var m map[string]any
+		if json.Unmarshal(body, &m) == nil {
+			for _, k := range keys {
+				if s, ok := m[k].(string); ok && ovIsVirtualGUIDValue(s) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // ovItemListTarget 从 item/list 请求体解析虚拟库相关 guid（parent 优先）
 func ovItemListTarget(body []byte) string {
 	if len(body) == 0 {

@@ -58,6 +58,16 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/v/api/v1/search/list" && r.Method == "GET":
 		o.handleSearch(w, r)
 
+	case strings.HasSuffix(p, "/tag/list"):
+		// 虚拟库/虚拟影片的筛选条：官方后端不认识虚拟 guid 会回错误信封，客户端整页
+		// 「加载失败/网络异常」且不再请求 item/list；本地回空筛选条（v1.3.149）
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+		if ovRequestHasVirtualGUID(r, body) {
+			ovWriteJSON(w, map[string]any{"code": 0, "msg": "", "data": map[string]any{"genres": []any{}, "locate": []any{}}})
+		} else {
+			o.forward(w, r, body)
+		}
+
 	case p == "/v/api/v1/mediadb/list":
 		// 媒体库列表：注入「📡 在线影视」虚拟库（本地媒体库往后排）
 		o.ovHandleMediaDBList(w, r)
@@ -71,10 +81,38 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			o.forward(w, r, nil)
 		}
 
-	case p == "/v/api/v1/item/list":
-		// 库目录浏览：虚拟库根 → 分类目录；分类 → 在线片单；其它原样透传
+	case p == "/v/api/v1/item/list" || strings.HasPrefix(p, "/v/api/v1/item/list/"):
+		// 库目录浏览：虚拟库根 → 分类目录；分类 → 在线片单；其它原样透传。
+		// 兼容三种客户端传参：JSON 体（App/Web POST）、query 参数、路径后缀 /item/list/{guid}
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-		if tgt := ovItemListTarget(body); tgt != "" {
+		tgt := ovItemListTarget(body)
+		if tgt == "" {
+			q := r.URL.Query()
+			for _, k := range []string{"parent_guid", "ancestor_guid", "guid", "lib_guid", "library_guid"} {
+				if ovIsVirtualGUIDValue(q.Get(k)) {
+					tgt = strings.TrimSpace(q.Get(k))
+					break
+				}
+			}
+			if tgt == "" && strings.HasPrefix(p, "/v/api/v1/item/list/") {
+				sub := strings.TrimPrefix(p, "/v/api/v1/item/list/")
+				if ovIsVirtualGUIDValue(sub) {
+					tgt = sub
+				}
+			}
+			if tgt != "" && len(body) == 0 {
+				m := map[string]any{"parent_guid": tgt}
+				for _, k := range []string{"page", "page_size", "offset"} {
+					if v := q.Get(k); v != "" {
+						m[k] = v
+					}
+				}
+				if b, err := json.Marshal(m); err == nil {
+					body = b
+				}
+			}
+		}
+		if tgt != "" {
 			o.ovHandleItemList(w, r, body, tgt)
 		} else {
 			o.forward(w, r, body)
@@ -372,6 +410,43 @@ func ovPosterPath(poster string) string {
 	return "/v/api/v1/sys/img/online/" + base64.RawURLEncoding.EncodeToString([]byte(poster))
 }
 
+// ovVoteStr 评分按官方契约输出字符串（严格客户端 Flutter 模型只认字符串；
+// Web 端官方 schema 同样是字符串，默认 "0"）。
+func ovVoteStr(score float64) string {
+	if score <= 0 {
+		return "0"
+	}
+	return strconv.FormatFloat(score, 'f', -1, 64)
+}
+
+// ovDateStr 年份/日期规范化为 yyyy-MM-dd（TV 严格模型解析 DateTime 要求完整日期；
+// 无法识别一律空串，避免 "0"/纯年份原样下发导致整页解析失败）。
+func ovDateStr(v string) string {
+	s := strings.TrimSpace(v)
+	if s == "" || s == "0" || strings.EqualFold(s, "null") || s == "-" {
+		return ""
+	}
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
+		return s[:10]
+	}
+	if len(s) == 7 && s[4] == '-' {
+		return s + "-01"
+	}
+	if len(s) == 4 {
+		digits := true
+		for _, r := range s {
+			if r < '0' || r > '9' {
+				digits = false
+				break
+			}
+		}
+		if digits {
+			return s + "-01-01"
+		}
+	}
+	return ""
+}
+
 // ovBuildSearchCard 构造飞牛影视搜索结果卡片（字段与官方 VO 对齐）
 func ovBuildSearchCard(t *ovTitle) map[string]any {
 	guid := ovTitleGUID(t.SourceID, t.VodID)
@@ -420,12 +495,12 @@ func ovBuildSearchCard(t *ovTitle) map[string]any {
 		"is_favorite":              0,
 		"watched":                  0,
 		"watched_ts":               0,
-		"vote_average":             t.Score,
+		"vote_average":             ovVoteStr(t.Score),
 		"media_stream":             map[string]any{"resolutions": nil, "audio_type": nil, "color_range_type": nil},
-		"release_date":             t.Year,
+		"release_date":             ovDateStr(t.Year),
 		"season_number":            seasonNo,
 		"episode_number":           0,
-		"air_date":                 t.Year,
+		"air_date":                 ovDateStr(t.Year),
 		"number_of_seasons":        seasons,
 		"number_of_episodes":       nep,
 		"local_number_of_seasons":  0,
@@ -485,7 +560,7 @@ func ovBaseItem() map[string]any {
 		"guid": "", "lan": "zh-CN", "imdb_id": "", "trim_id": "", "tv_title": "",
 		"parent_guid": "", "parent_title": "", "title": "", "type": "Episode",
 		"poster": "", "poster_width": 0, "poster_height": 0, "is_favorite": 0,
-		"watched": 0, "is_watched": 0, "watched_ts": 0, "vote_average": 0.0,
+		"watched": 0, "is_watched": 0, "watched_ts": 0, "vote_average": "0",
 		"media_stream": map[string]any{"resolutions": nil, "audio_type": nil, "color_range_type": nil},
 		"release_date": "", "season_number": 1, "episode_number": 0, "air_date": "",
 		"number_of_seasons": 0, "number_of_episodes": 0,
@@ -501,7 +576,7 @@ func ovSeriesMeta(t *ovTitle) map[string]any {
 	poster := ovPosterPath(t.Poster)
 	return map[string]any{
 		"posters": poster, "backdrops": poster, "overview": ovTruncateRunes(t.Overview, 500),
-		"vote_average": t.Score, "release_date": t.Year, "air_date": t.Year,
+		"vote_average": ovVoteStr(t.Score), "release_date": ovDateStr(t.Year), "air_date": ovDateStr(t.Year),
 		"production_countries": ovAreaList(t.Area), "genres": []any{}, "number_of_seasons": 1,
 		"poster": poster,
 	}
@@ -545,10 +620,10 @@ func ovDetailItem(t *ovTitle) map[string]any {
 		"guid": guid, "imdb_id": "", "trim_id": "", "tv_title": "", "parent_title": "",
 		"title": t.Name, "logos": "", "original_title": "",
 		"backdrops": poster, "posters": poster, "poster_width": 0, "poster_height": 0,
-		"vote_average": t.Score, "genres": []any{}, "content_ratings": "",
-		"release_date": t.Year, "runtime": 0, "production_countries": ovAreaList(t.Area),
+		"vote_average": ovVoteStr(t.Score), "genres": []any{}, "content_ratings": "",
+		"release_date": ovDateStr(t.Year), "runtime": 0, "production_countries": ovAreaList(t.Area),
 		"overview": overview, "is_favorite": 0, "is_watched": 0, "watched_ts": 0,
-		"air_date": t.Year, "season_number": seasonNo, "number_of_seasons": seasons,
+		"air_date": ovDateStr(t.Year), "season_number": seasonNo, "number_of_seasons": seasons,
 		"number_of_episodes": nep, "local_number_of_episodes": 0, "local_number_of_seasons": 0,
 		"can_play": 1, "type": typ, "play_error": "", "parent_guid": "",
 		"ancestor_guid": "", "ancestor_name": "🌐在线影视", "ancestor_category": typ,
