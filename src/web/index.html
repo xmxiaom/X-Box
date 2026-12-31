@@ -1715,6 +1715,14 @@ function onlineRender(){
     '<span>音频流：' + (stats.stream || 0) + ' 次 / ' + Math.round((stats.upBytes || 0) / 1048576) + ' MB</span>' +
     '<span>歌词：' + (stats.lyric || 0) + ' 次</span></div></div>';
 
+  h += '<div class="card" style="margin-bottom:12px"><h3>音乐缓存<span class="h-action" style="font-weight:normal;font-size:11px;color:var(--text3)">在飞牛音乐里播放过的在线歌曲自动保存到该目录</span></h3>' +
+    '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12px">' +
+    '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="om-cache-on" ' + (cfg.cacheEnabled ? 'checked' : '') + '> 启用播放缓存</label>' +
+    '<input type="text" id="om-cache-dir" placeholder="缓存目录（绝对路径，例如 /vol1/1000/music/cache）" style="flex:1;min-width:220px" value="' + esc(cfg.cacheDir || '') + '">' +
+    '<button class="btn btn-sm" onclick="omPickCacheDir()">选择目录</button>' +
+    '<button class="btn btn-primary btn-sm" onclick="onlineSaveCfg()">保存设置</button></div>' +
+    '<div style="font-size:11px;color:var(--text3);margin-top:6px">已缓存 ' + (st.cacheCount || 0) + ' 首 / ' + (Math.round((st.cacheBytes || 0) / 1048576 * 10) / 10) + ' MB · 文件名「歌手 - 歌名.mp3」，已存在同名文件不会覆盖</div></div>';
+
   h += '<div class="card" style="margin-bottom:12px"><h3>在线音源与搜索设置</h3><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px">';
   srcList.forEach(([k, label, desc]) => {
     h += '<label style="display:flex;align-items:flex-start;gap:6px;font-size:12px;cursor:pointer">' +
@@ -1777,6 +1785,14 @@ async function onlineToggle(enable){
   omBusy = false; onlineRender();
 }
 
+function omPickCacheDir(){
+  if(typeof openDirPicker !== 'function'){ toast('目录选择器不可用，请手动输入路径', 'err'); return; }
+  openDirPicker(function(p){
+    const el = document.getElementById('om-cache-dir');
+    if(el) el.value = p || '';
+  });
+}
+
 async function onlineSaveCfg(){
   const sources = {};
   ['mitu','kuwo','netease','audius','jamendo'].forEach(k => {
@@ -1786,11 +1802,15 @@ async function onlineSaveCfg(){
   const limitEl = document.getElementById('om-limit');
   const toEl = document.getElementById('om-timeout');
   const tagEl = document.getElementById('om-tag');
+  const cacheOnEl = document.getElementById('om-cache-on');
+  const cacheDirEl = document.getElementById('om-cache-dir');
   const body = {
     sources: sources,
     onlineLimit: parseInt(limitEl ? limitEl.value : '30', 10) || 30,
     timeoutS: parseInt(toEl ? toEl.value : '6', 10) || 6,
     showSourceTag: !!(tagEl && tagEl.checked),
+    cacheEnabled: !!(cacheOnEl && cacheOnEl.checked),
+    cacheDir: (cacheDirEl ? cacheDirEl.value : '').trim(),
   };
   try{
     omStatus = await api('/api/online/config', {method:'POST', body: JSON.stringify(body)});

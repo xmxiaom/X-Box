@@ -484,6 +484,8 @@ func (o *onlineMusic) serveStream(w http.ResponseWriter, r *http.Request, guid s
 			continue
 		}
 		defer resp.Body.Close()
+		// 播放过的在线歌曲自动缓存到配置的缓存目录（异步，不阻塞播放；同名文件不覆盖）
+		o.startCacheTrack(t, link)
 		h := w.Header()
 		for _, k := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"} {
 			if v := resp.Header.Get(k); v != "" {

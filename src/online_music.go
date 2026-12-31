@@ -50,6 +50,8 @@ type omConfig struct {
 	OnlineLimit   int             `json:"onlineLimit"`   // 单次搜索最多追加多少条在线结果
 	ShowSourceTag bool            `json:"showSourceTag"` // 是否在标题前加来源标记（如 [Mitu]）
 	TimeoutS      int             `json:"timeoutS"`      // 等待在线结果的最长秒数
+	CacheEnabled  bool            `json:"cacheEnabled"`  // 在飞牛音乐里播放过的在线歌曲自动缓存到缓存目录（v1.3.148）
+	CacheDir      string          `json:"cacheDir"`      // 音乐缓存目录（绝对路径）
 }
 
 // omStats 运行统计（前端状态卡片展示）
@@ -185,6 +187,7 @@ func omNormalizeConfig(c omConfig) omConfig {
 	if c.TimeoutS <= 0 || c.TimeoutS > 20 {
 		c.TimeoutS = omDefaultTimeout
 	}
+	c.CacheDir = strings.TrimSpace(c.CacheDir)
 	return c
 }
 
@@ -672,6 +675,7 @@ func (o *onlineMusic) statusView() map[string]any {
 	} else if upOK && !o.running {
 		role = "需重新接管"
 	}
+	cacheCount, cacheBytes := omCountCacheDir(cfg.CacheDir)
 	return map[string]any{
 		"running":    o.running,
 		"enabled":    cfg.Enabled,
@@ -687,6 +691,8 @@ func (o *onlineMusic) statusView() map[string]any {
 		"stats":      o.stats,
 		"tracks":     len(o.tracks),
 		"lyrics":     len(o.lyrics),
+		"cacheCount": cacheCount,
+		"cacheBytes": cacheBytes,
 	}
 }
 
@@ -711,6 +717,8 @@ func (s *Server) handleOnlineConfig(w http.ResponseWriter, r *http.Request) {
 		OnlineLimit   *int            `json:"onlineLimit"`
 		ShowSourceTag *bool           `json:"showSourceTag"`
 		TimeoutS      *int            `json:"timeoutS"`
+		CacheEnabled  *bool           `json:"cacheEnabled"`
+		CacheDir      *string         `json:"cacheDir"`
 	}
 	if json.Unmarshal(body, &in) != nil {
 		om.mu.Unlock()
@@ -733,7 +741,31 @@ func (s *Server) handleOnlineConfig(w http.ResponseWriter, r *http.Request) {
 	if in.TimeoutS != nil {
 		cfg.TimeoutS = *in.TimeoutS
 	}
+	if in.CacheEnabled != nil {
+		cfg.CacheEnabled = *in.CacheEnabled
+	}
+	if in.CacheDir != nil {
+		cfg.CacheDir = strings.TrimSpace(*in.CacheDir)
+	}
 	cfg = omNormalizeConfig(cfg)
+	// 音乐缓存目录校验：必须绝对路径，自动建目录；启用缓存时目录不能为空
+	if cfg.CacheDir != "" {
+		if !filepath.IsAbs(cfg.CacheDir) {
+			om.mu.Unlock()
+			fail(w, 400, "缓存目录需为绝对路径（例如 /vol1/1000/music/cache）")
+			return
+		}
+		if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
+			om.mu.Unlock()
+			fail(w, 400, "无法创建缓存目录："+err.Error())
+			return
+		}
+	}
+	if cfg.CacheEnabled && cfg.CacheDir == "" {
+		om.mu.Unlock()
+		fail(w, 400, "启用播放缓存前请先选择缓存目录")
+		return
+	}
 	cfg.Enabled = prev.Enabled // 开关只由 enable/disable 控制
 	om.cfg = cfg
 	om.saveConfigLocked()
