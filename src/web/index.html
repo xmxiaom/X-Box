@@ -52,6 +52,10 @@ body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;backgr
 /* 媒体页 vdl/mdl：面板自身是 flex 列（说明/搜索框/状态固定顶端），仅结果区滚动（v1.3.49） */
 #media-pane-vdl,#media-pane-mdl{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
 #dlv-results,#dlm-results{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch}
+/* 在线音乐板块（v1.3.145）：面板自身占满剩余高度并在内部滚动，顶部「媒体管理」标题与
+   各子板块标签保持固定；搜索/试听结果再多也能向下滚动完整显示（含底部试听播放器） */
+#media-pane-online{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;padding-bottom:20px;overscroll-behavior:contain}
+#media-pane-online .tblwrap{overflow-x:auto}
 
 /* ===== 通用组件 ===== */
 .btn{border:none;border-radius:6px;padding:8px 16px;font-size:14px;cursor:pointer;transition:.15s;display:inline-flex;align-items:center;gap:6px}
