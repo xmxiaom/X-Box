@@ -58,10 +58,34 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/v/api/v1/search/list" && r.Method == "GET":
 		o.handleSearch(w, r)
 
+	case p == "/v/api/v1/mediadb/list":
+		// 媒体库列表：注入「📡 在线影视」虚拟库（本地媒体库往后排）
+		o.ovHandleMediaDBList(w, r)
+
+	case strings.HasPrefix(p, "/v/api/v1/mdb/"):
+		// App/Web 打开媒体库前的库存在校验
+		guid := strings.TrimSpace(strings.TrimPrefix(p, "/v/api/v1/mdb/"))
+		if guid == ovLibGUID || strings.HasPrefix(guid, ovCatPrefix) {
+			o.ovHandleMdbDetail(w, r, guid)
+		} else {
+			o.forward(w, r, nil)
+		}
+
+	case p == "/v/api/v1/item/list":
+		// 库目录浏览：虚拟库根 → 分类目录；分类 → 在线片单；其它原样透传
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if tgt := ovItemListTarget(body); tgt != "" {
+			o.ovHandleItemList(w, r, body, tgt)
+		} else {
+			o.forward(w, r, body)
+		}
+
 	case strings.HasPrefix(p, "/v/api/v1/item/") && isGet:
 		guid := strings.TrimPrefix(p, "/v/api/v1/item/")
 		if ovIsOnlineGUID(guid) {
 			o.handleItem(w, r, guid)
+		} else if guid == ovLibGUID || strings.HasPrefix(guid, ovCatPrefix) {
+			o.ovHandleLibItem(w, r, guid)
 		} else {
 			o.forward(w, r, nil)
 		}
@@ -775,9 +799,15 @@ func (o *onlineVideo) ovRefInfo(ctx context.Context, mg string, ref *ovMediaRef)
 		streamURL = resolved
 	} else {
 		streamURL = raw
+		if err != nil {
+			o.noteErr("分享页解析失败（%s）：%v", t.SourceName, err)
+		}
 	}
-	wrapper = "MP4"
-	if ovLooksHLS(streamURL) {
+	// 默认 HLS：分享页/跳转页解析出的多为 m3u8；只有明确 .mp4 直链才用 MP4 包装
+	lu := strings.ToLower(streamURL)
+	if strings.Contains(lu, ".mp4") && !strings.Contains(lu, ".m3u8") {
+		wrapper = "MP4"
+	} else {
 		wrapper = "HLS"
 	}
 	return epTitle, mediaGUID, videoGUID, wrapper, streamURL, true
@@ -845,6 +875,11 @@ func (o *onlineVideo) handleStreamList(w http.ResponseWriter, r *http.Request, g
 	ovWriteJSON(w, map[string]any{"code": 0, "msg": "", "data": ovStreamListData(t, t.Name, mg, vg, "HLS", 0)})
 }
 
+// ovPlayConfig 飞牛原生 play_config（禁用时全 0，不触发自动跳过）
+func ovPlayConfig(guid string) map[string]any {
+	return map[string]any{"guid": guid, "skip_opening": 0, "skip_ending": 0}
+}
+
 // handlePlayInfo POST /v/api/v1/play/info
 func (o *onlineVideo) handlePlayInfo(w http.ResponseWriter, r *http.Request, guid string) {
 	ctx := r.Context()
@@ -862,7 +897,7 @@ func (o *onlineVideo) handlePlayInfo(w http.ResponseWriter, r *http.Request, gui
 		eg := guid
 		info := map[string]any{
 			"grand_guid": "", "guid": eg, "parent_guid": ovSeasonGUID(t.SourceID, t.VodID, 1),
-			"play_config": nil, "ts": 0, "type": "Episode",
+			"play_config": ovPlayConfig(eg), "ts": 0, "type": "Episode",
 			"video_guid": ovVideoGUID("e", t.SourceID, t.VodID, line, ep), "audio_guid": "",
 			"subtitle_guid": "", "media_guid": ovMediaGUID("e", t.SourceID, t.VodID, line, ep),
 			"item": item, "direct_link_audio_index": -1,
@@ -891,7 +926,7 @@ func (o *onlineVideo) handlePlayInfo(w http.ResponseWriter, r *http.Request, gui
 		item := ovEpisodeItem(t, lineIdx, epIdx)
 		info := map[string]any{
 			"grand_guid": "", "guid": eg, "parent_guid": ovSeasonGUID(t.SourceID, t.VodID, 1),
-			"play_config": nil, "ts": 0, "type": "Episode",
+			"play_config": ovPlayConfig(eg), "ts": 0, "type": "Episode",
 			"video_guid": ovVideoGUID("e", t.SourceID, t.VodID, lineIdx, epIdx), "audio_guid": "",
 			"subtitle_guid": "", "media_guid": ovMediaGUID("e", t.SourceID, t.VodID, lineIdx, epIdx),
 			"item": item, "direct_link_audio_index": -1,
@@ -902,7 +937,7 @@ func (o *onlineVideo) handlePlayInfo(w http.ResponseWriter, r *http.Request, gui
 	// 电影：影片级 play info
 	tGuid := ovTitleGUID(t.SourceID, t.VodID)
 	info := map[string]any{
-		"grand_guid": "", "guid": tGuid, "parent_guid": "", "play_config": nil, "ts": 0,
+		"grand_guid": "", "guid": tGuid, "parent_guid": "", "play_config": ovPlayConfig(tGuid), "ts": 0,
 		"type": t.Type, "video_guid": ovVideoGUID("t", t.SourceID, t.VodID, 0, 0),
 		"audio_guid": "", "subtitle_guid": "",
 		"media_guid": ovMediaGUID("t", t.SourceID, t.VodID, 0, 0),
@@ -911,33 +946,16 @@ func (o *onlineVideo) handlePlayInfo(w http.ResponseWriter, r *http.Request, gui
 	ovWriteJSON(w, map[string]any{"code": 0, "msg": "", "data": info})
 }
 
-// ovPlayLink 根据 wrapper 构造 play_link（绝对地址）
+// ovPlayLink 根据 wrapper 构造 play_link。
+// 使用「根相对路径」（/v/media/online/...）：飞牛影视 Web/App/TV 会按当前站点
+// 同源地址解析，避免 HTTPS 页面混入 http:// 被浏览器拦截，也避免 nginx 转发时
+// Host 为内网名/localhost 导致播放器取流失败。
 func (o *onlineVideo) ovPlayLink(r *http.Request, mg, wrapper string) string {
-	scheme := "http"
-	if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xf != "" {
-		if i := strings.Index(xf, ","); i > 0 {
-			xf = xf[:i]
-		}
-		if s := strings.TrimSpace(xf); s == "http" || s == "https" {
-			scheme = s
-		}
-	}
-	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-	if i := strings.Index(host, ","); i > 0 {
-		host = host[:i]
-	}
-	host = strings.TrimSpace(host)
-	if host == "" {
-		host = r.Host
-	}
-	if host == "" {
-		host = "localhost"
-	}
 	ep := "main.m3u8"
 	if wrapper == "MP4" {
 		ep = "direct"
 	}
-	return scheme + "://" + host + ovOnlinePrefix + "/" + url.PathEscape(mg) + "/" + ep
+	return ovOnlinePrefix + "/" + url.PathEscape(mg) + "/" + ep
 }
 
 // handlePlayPlay POST /v/api/v1/play/play
@@ -994,9 +1012,8 @@ func (o *onlineVideo) handleStreamPost(w http.ResponseWriter, r *http.Request, b
 	data := map[string]any{
 		"file_stream": f, "video_stream": v,
 		"audio_streams": []any{}, "subtitle_streams": []any{},
-		"qualities": []any{
-			map[string]any{"resolution": "原画", "bitrate": 0, "progressive": wrapper == "MP4", "is_m3u8": wrapper == "HLS"},
-		},
+		// 单线路不返回清晰度菜单项（官方式样空数组；is_m3u8=true 会被客户端置灰）
+		"qualities":          []any{},
 		"cloud_storage_info": nil, "play_link": link,
 	}
 	ovWriteJSON(w, map[string]any{"code": 0, "msg": "", "data": data})
@@ -1028,6 +1045,19 @@ func (o *onlineVideo) handleMediaOnline(w http.ResponseWriter, r *http.Request) 
 // ovResolveMediaURL 把播放地址解析成真实媒体地址：直链直接用，分享页尝试嗅探 m3u8/mp4
 func (o *onlineVideo) ovResolveMediaURL(ctx context.Context, epURL, siteRoot string) (string, error) {
 	return ovResolveMediaURLShared(ctx, epURL, siteRoot)
+}
+
+// ovCacheResolved 写入分享页 → 媒体地址解析缓存
+func ovCacheResolved(raw, resolved string) {
+	if raw == "" || resolved == "" {
+		return
+	}
+	ovResolveMu.Lock()
+	if len(ovResolveCache) > 800 {
+		ovResolveCache = map[string]ovResolved{}
+	}
+	ovResolveCache[raw] = ovResolved{url: resolved, at: time.Now()}
+	ovResolveMu.Unlock()
 }
 
 // ovResolveMediaURLShared 带缓存的分享页解析（播放页 /share/<id> 等）
@@ -1129,7 +1159,9 @@ func ovUnescapeMedia(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// ovServePlaylist /v/media/online/{mg}/main.m3u8：取源播放列表并改写分片地址为本代理
+// ovServePlaylist /v/media/online/{mg}/main.m3u8：取源播放列表并改写分片地址为本代理。
+// 首个地址失败（源站删链/404/403 等）时自动尝试同片其它线路与其它资源站的同名影片，
+// 提高实际可播率（与参考实现的线路自动换源对齐）。
 func (o *onlineVideo) ovServePlaylist(w http.ResponseWriter, r *http.Request, mg string) {
 	ctx := r.Context()
 	ref := o.ovResolveMedia(ctx, mg)
@@ -1139,53 +1171,197 @@ func (o *onlineVideo) ovServePlaylist(w http.ResponseWriter, r *http.Request, mg
 	}
 	_, _, _, wrapper, streamURL, ok := o.ovRefInfo(ctx, mg, ref)
 	if !ok || streamURL == "" {
+		o.noteErr("播放地址解析失败：缺少有效播放链接(%s)", mg)
 		http.Error(w, "线路已失效或缺少该分集", 410)
 		return
 	}
-	if wrapper == "MP4" || !ovLooksHLS(streamURL) {
+	if wrapper == "MP4" {
 		// 实际是直链（MP4）：重定向到直链代理
 		http.Redirect(w, r, ovOnlinePrefix+"/"+url.PathEscape(mg)+"/direct", http.StatusFound)
 		return
 	}
+	epIdx := 0
+	if ref.kind == "episode" {
+		epIdx = ref.ep
+	}
+	candidates := []string{streamURL}
+	altLoaded := false
+	for i := 0; ; i++ {
+		if i >= len(candidates) || i >= 6 {
+			http.Error(w, "播放列表获取失败：所有线路均不可用", 502)
+			return
+		}
+		text, base, kind, err := o.ovPlaylistTry(ctx, mg, candidates[i], 0)
+		if err == nil && kind == "hls" {
+			out := ovRewriteM3U8(text, base, mg)
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			_, _ = io.WriteString(w, out)
+			o.mu.Lock()
+			o.stats.Proxy++
+			o.mu.Unlock()
+			return
+		}
+		if err == nil && kind == "mp4" {
+			// 实际是直链媒体：重定向到直链代理（指定备选地址时用 ?u= 透传）
+			if i == 0 {
+				http.Redirect(w, r, ovOnlinePrefix+"/"+url.PathEscape(mg)+"/direct", http.StatusFound)
+			} else {
+				http.Redirect(w, r, ovProxyURL(mg, candidates[i]), http.StatusFound)
+			}
+			return
+		}
+		if err != nil {
+			o.noteErr("播放列表获取失败（第 %d 个地址）：%v", i+1, err)
+		}
+		if !altLoaded {
+			altLoaded = true
+			candidates = append(candidates, o.ovAltStreamURLs(ctx, ref.title, epIdx)...)
+		}
+	}
+}
+
+// ovPlaylistTry 尝试拉取一个播放地址：
+//   - kind="hls"：返回 m3u8 文本与基准地址；
+//   - kind="mp4"：远端是直链媒体（或分享页嗅探到 mp4，已写入解析缓存），调用方转 /direct；
+//   - err != nil：HTTP 非 200 / 网络失败 / 分享页解析失败。
+func (o *onlineVideo) ovPlaylistTry(ctx context.Context, mg, streamURL string, depth int) (text, base, kind string, err error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", streamURL, nil)
 	if err != nil {
-		http.Error(w, "构造播放列表请求失败", 502)
-		return
+		return "", "", "", err
 	}
 	ovSetMediaHeaders(req, streamURL)
 	resp, err := ovStreamHTTP.Do(req)
 	if err != nil {
-		http.Error(w, "获取播放列表失败："+err.Error(), 502)
-		return
+		return "", "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		http.Error(w, fmt.Sprintf("播放列表 HTTP %d", resp.StatusCode), 502)
-		return
+		return "", "", "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		http.Error(w, "读取播放列表失败", 502)
-		return
+		return "", "", "", err
 	}
-	trimmed := bytes.TrimSpace(body)
-	if !bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
-		// 内容不是 HLS 播放列表（多为直链媒体）：转直链代理
-		http.Redirect(w, r, ovOnlinePrefix+"/"+url.PathEscape(mg)+"/direct", http.StatusFound)
-		return
-	}
-	base := streamURL
+	base = streamURL
 	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.String() != "" {
 		base = resp.Request.URL.String()
 	}
-	out := ovRewriteM3U8(string(trimmed), base, mg)
-	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	_, _ = io.WriteString(w, out)
-	o.mu.Lock()
-	o.stats.Proxy++
-	o.mu.Unlock()
+	trimmed := bytes.TrimSpace(body)
+	if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
+		return string(trimmed), base, "hls", nil
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if (strings.Contains(ct, "html") || bytes.HasPrefix(trimmed, []byte("<"))) && depth < 2 {
+		// 分享页 HTML：嗅探真实媒体地址
+		if found := ovSniffMediaURL(string(body), base); found != "" && found != streamURL {
+			ovCacheResolved(streamURL, found)
+			if ovLooksHLS(found) {
+				return o.ovPlaylistTry(ctx, mg, found, depth+1)
+			}
+			return "", "", "mp4", nil // 已缓存解析结果，/direct 会取到 mp4
+		}
+		return "", "", "", fmt.Errorf("分享页未解析出媒体地址")
+	}
+	// 直链媒体（video/mp4 等）
+	return "", "", "mp4", nil
+}
+
+// ovNormName 片名归一化（只保留字母数字与汉字、小写）用于跨站同名匹配
+func ovNormName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r >= 0x4e00 && r <= 0x9fff) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// ovAltStreamURLs 播放失败时的备选地址：同片其它线路 + 其它资源站的同名影片。
+// 只在首个地址失败时调用（有界并发搜索，最多等 5 秒）。
+func (o *onlineVideo) ovAltStreamURLs(ctx context.Context, t *ovTitle, epIdx int) []string {
+	if t == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" || seen[u] || len(out) >= 5 {
+			return
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	def := ovDefaultLine(t)
+	for i, l := range t.Lines {
+		if i == def || len(l.Episodes) == 0 {
+			continue
+		}
+		idx := epIdx
+		if idx < 0 || idx >= len(l.Episodes) {
+			idx = 0
+		}
+		add(l.Episodes[idx].URL)
+	}
+	cfg := o.snapshotConfig()
+	var srcs []ovSource
+	for _, s := range cfg.Sources {
+		if s.Enabled && s.API != "" && s.ID != t.SourceID {
+			srcs = append(srcs, s)
+		}
+	}
+	if len(srcs) == 0 {
+		return out
+	}
+	key := ovNormName(t.Name)
+	type res struct{ list []*ovTitle }
+	ch := make(chan res, len(srcs))
+	for _, src := range srcs {
+		go func(src ovSource) {
+			defer func() { _ = recover(); ch <- res{} }()
+			sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			items, err := ovSearchSource(sctx, src, t.Name)
+			if err != nil {
+				ch <- res{}
+				return
+			}
+			ch <- res{list: items}
+		}(src)
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	got := 0
+	for got < len(srcs) && len(out) < 5 {
+		select {
+		case r := <-ch:
+			got++
+			for _, c := range r.list {
+				if c == nil || ovNormName(c.Name) != key {
+					continue
+				}
+				l := ovClampLine(c, ovDefaultLine(c))
+				if l == nil || len(l.Episodes) == 0 {
+					continue
+				}
+				idx := epIdx
+				if c.Type == "Movie" || len(l.Episodes) == 1 {
+					idx = 0
+				} else if idx >= len(l.Episodes) {
+					idx = len(l.Episodes) - 1
+				}
+				add(l.Episodes[idx].URL)
+			}
+		case <-timer.C:
+			return out
+		case <-ctx.Done():
+			return out
+		}
+	}
+	return out
 }
 
 // ovSetMediaHeaders 给上游媒体请求设置 UA/Referer
@@ -1358,6 +1534,17 @@ func (o *onlineVideo) ovCopyStream(w http.ResponseWriter, r *http.Request, resp 
 // ovServeDirect /v/media/online/{mg}/direct 与 /v/api/v1/media/range/{mg}：直链流代理（带 Range）
 func (o *onlineVideo) ovServeDirect(w http.ResponseWriter, r *http.Request, mg string) {
 	ctx := r.Context()
+	// 备选线路直链：?u=<base64url 绝对地址> 直接代理
+	if enc := strings.TrimSpace(r.URL.Query().Get("u")); enc != "" {
+		if raw, err := base64.RawURLEncoding.DecodeString(enc); err == nil {
+			if u := string(raw); strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+				o.ovProxyRemote(w, r, u, mg, false)
+				return
+			}
+		}
+		http.Error(w, "资源地址非法", 400)
+		return
+	}
 	ref := o.ovResolveMedia(ctx, mg)
 	if ref == nil {
 		http.Error(w, "在线播放信息不存在", 404)
@@ -1365,6 +1552,7 @@ func (o *onlineVideo) ovServeDirect(w http.ResponseWriter, r *http.Request, mg s
 	}
 	_, _, _, wrapper, streamURL, ok := o.ovRefInfo(ctx, mg, ref)
 	if !ok || streamURL == "" {
+		o.noteErr("直链取流失败：缺少有效播放链接(%s)", mg)
 		http.Error(w, "线路已失效或缺少该分集", 410)
 		return
 	}

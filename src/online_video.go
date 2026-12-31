@@ -52,12 +52,14 @@ type ovSource struct {
 
 // ovConfig 在线视频配置（${XBOX_DATA}/online-video.json）
 type ovConfig struct {
-	Enabled       bool       `json:"enabled"`       // 启动时自动接管
-	OnlineFirst   bool       `json:"onlineFirst"`   // 在线结果排在本地媒体库前面（默认开）
-	MaxPerKeyword int        `json:"maxPerKeyword"` // 每个关键词最多注入多少条在线结果
-	TimeoutS      int        `json:"timeoutS"`      // 等待资源站搜索的最长秒数
-	FilterJunk    bool       `json:"filterJunk"`    // 过滤预告/解说/花絮等噪音
-	Sources       []ovSource `json:"sources"`
+	Enabled        bool       `json:"enabled"`        // 启动时自动接管
+	OnlineFirst    bool       `json:"onlineFirst"`    // 搜索结果里在线排在本地前面（默认开）
+	LibraryEnabled bool       `json:"libraryEnabled"` // 在飞牛影视媒体库里增加「📡在线影视」虚拟库（默认开）
+	LibraryFirst   bool       `json:"libraryFirst"`   // 虚拟库排最前（本地媒体库往后排，默认开）
+	MaxPerKeyword  int        `json:"maxPerKeyword"`  // 每个关键词最多注入多少条在线结果
+	TimeoutS       int        `json:"timeoutS"`       // 等待资源站搜索的最长秒数
+	FilterJunk     bool       `json:"filterJunk"`     // 过滤预告/解说/花絮等噪音
+	Sources        []ovSource `json:"sources"`
 }
 
 // ovStats 运行统计
@@ -90,8 +92,10 @@ type onlineVideo struct {
 	titleOrder []string
 
 	upstreamCli *http.Client
+	errLog      []string // 最近播放/解析错误（最多 8 条，供面板诊断）
 	// 测试注入点
 	searchHook func(ctx context.Context, q string) []*ovTitle
+	libHook    func(ctx context.Context, catKey string) ([]*ovTitle, int)
 }
 
 var ov = &onlineVideo{titles: map[string]*ovTitle{}}
@@ -129,24 +133,26 @@ func ovInit(dataDir string) {
 // ovDefaultSources 内置资源站（2026-12 实测可访问的苹果 CMS 公共接口；可停用/删除/自定义）
 func ovDefaultSources() []ovSource {
 	return []ovSource{
-		{ID: "360zy", Name: "360资源", API: "https://360zy.com/api.php/provide/vod/at/json", Enabled: true, Builtin: true},
 		{ID: "baofeng", Name: "暴风资源", API: "https://bfzyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
-		{ID: "liangzi", Name: "量子资源", API: "https://cj.lziapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
-		{ID: "feifan", Name: "非凡资源", API: "https://cj.ffzyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
+		{ID: "360zy", Name: "360资源", API: "https://360zy.com/api.php/provide/vod/at/json", Enabled: true, Builtin: true},
 		{ID: "hongniu", Name: "红牛资源", API: "https://www.hongniuzy2.com/api.php/provide/vod/at/json", Enabled: true, Builtin: true},
 		{ID: "jisu", Name: "极速资源", API: "https://jszyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
+		{ID: "liangzi", Name: "量子资源", API: "https://cj.lziapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
+		{ID: "feifan", Name: "非凡资源", API: "https://cj.ffzyapi.com/api.php/provide/vod/", Enabled: true, Builtin: true},
 	}
 }
 
 // ovDefaultConfig 默认配置
 func ovDefaultConfig() ovConfig {
 	return ovConfig{
-		Enabled:       false,
-		OnlineFirst:   true,
-		MaxPerKeyword: ovDefaultLimit,
-		TimeoutS:      ovDefaultTimeout,
-		FilterJunk:    true,
-		Sources:       ovDefaultSources(),
+		Enabled:        false,
+		OnlineFirst:    true,
+		LibraryEnabled: true,
+		LibraryFirst:   true,
+		MaxPerKeyword:  ovDefaultLimit,
+		TimeoutS:       ovDefaultTimeout,
+		FilterJunk:     true,
+		Sources:        ovDefaultSources(),
 	}
 }
 
@@ -192,14 +198,28 @@ func ovNormalizeConfig(c ovConfig) ovConfig {
 func (o *onlineVideo) configPath() string { return filepath.Join(o.dataDir, ovConfigFile) }
 func (o *onlineVideo) titlesPath() string { return filepath.Join(o.dataDir, ovTitlesFile) }
 
-// loadConfig 读取配置
+// loadConfig 读取配置（旧版配置缺少的开关字段按默认值补齐：库扩展默认开启）
 func (o *onlineVideo) loadConfig() {
 	b, err := os.ReadFile(o.configPath())
 	if err != nil {
 		return
 	}
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal(b, &raw)
 	var c ovConfig
 	if json.Unmarshal(b, &c) == nil {
+		if _, ok := raw["libraryEnabled"]; !ok {
+			c.LibraryEnabled = true
+		}
+		if _, ok := raw["libraryFirst"]; !ok {
+			c.LibraryFirst = true
+		}
+		if _, ok := raw["filterJunk"]; !ok {
+			c.FilterJunk = true
+		}
+		if _, ok := raw["onlineFirst"]; !ok {
+			c.OnlineFirst = true
+		}
 		o.mu.Lock()
 		o.cfg = ovNormalizeConfig(c)
 		o.mu.Unlock()
@@ -325,7 +345,7 @@ func (o *onlineVideo) findSource(id string) (ovSource, bool) {
 func (o *onlineVideo) ensureTitle(ctx context.Context, sourceID, vodID string) *ovTitle {
 	key := sourceID + "|" + vodID
 	o.mu.Lock()
-	if t := o.titles[key]; t != nil && (len(t.Lines) > 0 || t.At.After(time.Now().Add(-10*time.Minute))) {
+	if t := o.titles[key]; t != nil && len(t.Lines) > 0 {
 		cp := *t
 		o.mu.Unlock()
 		return &cp
@@ -740,6 +760,21 @@ func onlineVideoShutdown() {
 
 // ---------- X-Box 面板 API ----------
 
+// noteErr 记录一条播放/解析错误（面板「最近错误」展示，最多保留 8 条）
+func (o *onlineVideo) noteErr(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if len(msg) > 220 {
+		msg = msg[:220]
+	}
+	line := time.Now().Format("15:04:05") + " " + msg
+	o.mu.Lock()
+	o.errLog = append(o.errLog, line)
+	if len(o.errLog) > 8 {
+		o.errLog = o.errLog[len(o.errLog)-8:]
+	}
+	o.mu.Unlock()
+}
+
 // ovStatusView 状态快照
 func (o *onlineVideo) statusView() map[string]any {
 	o.mu.Lock()
@@ -757,18 +792,19 @@ func (o *onlineVideo) statusView() map[string]any {
 		role = "需重新接管"
 	}
 	return map[string]any{
-		"running":    o.running,
-		"enabled":    cfg.Enabled,
-		"role":       role,
-		"error":      o.errMsg,
-		"target":     o.target,
-		"upstream":   o.upstream,
-		"targetOk":   targetOK,
-		"upstreamOk": upOK,
-		"startedAt":  o.startAt,
-		"config":     cfg,
-		"stats":      o.stats,
-		"titles":     len(o.titles),
+		"running":      o.running,
+		"enabled":      cfg.Enabled,
+		"role":         role,
+		"error":        o.errMsg,
+		"target":       o.target,
+		"upstream":     o.upstream,
+		"targetOk":     targetOK,
+		"upstreamOk":   upOK,
+		"startedAt":    o.startAt,
+		"config":       cfg,
+		"stats":        o.stats,
+		"titles":       len(o.titles),
+		"recentErrors": append([]string(nil), o.errLog...),
 	}
 }
 
@@ -785,11 +821,13 @@ func (s *Server) handleOnlineVideoConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in struct {
-		OnlineFirst   *bool      `json:"onlineFirst"`
-		MaxPerKeyword *int       `json:"maxPerKeyword"`
-		TimeoutS      *int       `json:"timeoutS"`
-		FilterJunk    *bool      `json:"filterJunk"`
-		Sources       []ovSource `json:"sources"`
+		OnlineFirst    *bool      `json:"onlineFirst"`
+		LibraryEnabled *bool      `json:"libraryEnabled"`
+		LibraryFirst   *bool      `json:"libraryFirst"`
+		MaxPerKeyword  *int       `json:"maxPerKeyword"`
+		TimeoutS       *int       `json:"timeoutS"`
+		FilterJunk     *bool      `json:"filterJunk"`
+		Sources        []ovSource `json:"sources"`
 	}
 	if json.Unmarshal(body, &in) != nil {
 		fail(w, 400, "参数格式错误")
@@ -800,6 +838,12 @@ func (s *Server) handleOnlineVideoConfig(w http.ResponseWriter, r *http.Request)
 	cfg := ov.cfg
 	if in.OnlineFirst != nil {
 		cfg.OnlineFirst = *in.OnlineFirst
+	}
+	if in.LibraryEnabled != nil {
+		cfg.LibraryEnabled = *in.LibraryEnabled
+	}
+	if in.LibraryFirst != nil {
+		cfg.LibraryFirst = *in.LibraryFirst
 	}
 	if in.MaxPerKeyword != nil {
 		cfg.MaxPerKeyword = *in.MaxPerKeyword
@@ -885,4 +929,7 @@ func ovResetForTest() {
 	ov.upstreamCli = nil
 	ov.ln, ov.srv, ov.srvDone = nil, nil, nil
 	ov.searchHook = nil
+	ov.libHook = nil
+	ov.errLog = nil
+	ovClearLibCaches()
 }

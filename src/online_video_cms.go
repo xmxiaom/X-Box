@@ -78,14 +78,22 @@ type cmsVod struct {
 	VodPlayURL  string `json:"vod_play_url"`
 }
 
+// ovCmsClass 苹果 CMS 分类项（ac=list 返回的 class 数组）
+type ovCmsClass struct {
+	TypeID   int    `json:"type_id"`
+	TypePID  int    `json:"type_pid"`
+	TypeName string `json:"type_name"`
+}
+
 // cmsResp 苹果 CMS 列表响应
 type cmsResp struct {
-	Code      int      `json:"code"`
-	Msg       string   `json:"msg"`
-	Page      int      `json:"page"`
-	PageCount int      `json:"pagecount"`
-	Total     int      `json:"total"`
-	List      []cmsVod `json:"list"`
+	Code      int          `json:"code"`
+	Msg       string       `json:"msg"`
+	Page      int          `json:"page"`
+	PageCount int          `json:"pagecount"`
+	Total     int          `json:"total"`
+	List      []cmsVod     `json:"list"`
+	Class     []ovCmsClass `json:"class"`
 }
 
 // ovJunkKeywords 搜索注入时过滤的噪音关键词（预告/解说/花絮等），可配置关闭
