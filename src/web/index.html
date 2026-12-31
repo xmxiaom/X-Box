@@ -632,9 +632,11 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary)
           <button class="mtab" id="mtab-mdl" onclick="mediaSwitch('mdl')">🎵 音乐下载</button>
           <button class="mtab" id="mtab-video" onclick="mediaSwitch('video')">📁 视频管理</button>
           <button class="mtab" id="mtab-audio" onclick="mediaSwitch('audio')">🎵 音乐管理</button>
+          <button class="mtab" id="mtab-online" onclick="mediaSwitch('online')">🎧 在线音乐</button>
         </div>
         <div id="media-pane-vdl" style="display:none"></div>
         <div id="media-pane-mdl" style="display:none"></div>
+        <div id="media-pane-online" style="display:none"></div>
         <div class="rows sticky-list" id="media-rows" style="display:none"></div>
       </div>
 
@@ -1335,12 +1337,13 @@ let mediaCache = [], mediaStates = {}, mediaTab = 'vdl', mediaTimer = null;
 
 function mediaSwitch(kind){
   mediaTab = kind;
-  for(const k of ['video','audio','vdl','mdl']){
+  for(const k of ['video','audio','vdl','mdl','online']){
     const el = document.getElementById('mtab-' + k);
     if(el) el.classList.toggle('active', kind === k);
   }
   document.getElementById('media-pane-vdl').style.display = kind === 'vdl' ? '' : 'none';
   document.getElementById('media-pane-mdl').style.display = kind === 'mdl' ? '' : 'none';
+  document.getElementById('media-pane-online').style.display = kind === 'online' ? '' : 'none';
   document.getElementById('media-rows').style.display = (kind === 'video' || kind === 'audio') ? '' : 'none';
   // 整理页面的副标题/右上刷新按钮只在整理 tab 显示
   const sub = document.getElementById('media-sub');
@@ -1378,6 +1381,7 @@ async function loadMediaTasks(){
 function renderMediaPage(){
   if(mediaTab === 'vdl'){ dlVideoRender(); return; }
   if(mediaTab === 'mdl'){ dlMusicRender(); return; }
+  if(mediaTab === 'online'){ onlineRender(); return; }
   dlListKind = null;
   const isV = mediaTab === 'video';
   // 音乐管理 tab 同时展示「音频整理」与「歌词整理」两类任务
@@ -1646,6 +1650,177 @@ function mediaDelete(id){
     try{ await apiRetry('/api/media/delete',{method:'POST',body:JSON.stringify({id:id})}); toast('已删除','ok'); loadMediaTasks(); }
     catch(e){ toast(e.message,'err'); }
   });
+}
+
+/* ---------- 在线音乐（v1.3.144）：接管飞牛音乐，本地+在线同台播放 ---------- */
+let omStatus = null, omBusy = false, omSearchItems = [], omSearchBusy = false, omSearchQ = '', omPlaying = '';
+
+function omDur(ms){
+  if(!ms) return '—';
+  const s = Math.round(ms / 1000);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+function omTryPlay(a){ try{ const p = a.play(); if(p && typeof p.catch === 'function') p.catch(()=>{}); }catch(e){} }
+function omStreamURL(guid){ return (window.__XB_BASE__ || '') + '/api/online/stream?guid=' + encodeURIComponent(guid); }
+
+function onlineRender(){
+  const pane = document.getElementById('media-pane-online');
+  if(!pane) return;
+  if(!omStatus){
+    pane.innerHTML = '<div class="proxy-hint">正在读取在线音乐状态…</div>';
+    onlineLoadStatus();
+    return;
+  }
+  const st = omStatus, cfg = st.config || {}, srcs = cfg.sources || {}, stats = st.stats || {};
+  const running = !!st.running;
+  const badge = running
+    ? '<span class="badge badge-green">运行中 · 已接管飞牛音乐</span>'
+    : (st.error ? '<span class="badge" style="background:var(--warn-light);color:#8a5d00">未接管（有错误）</span>'
+                : '<span class="badge badge-gray">未接管</span>');
+  const srcList = [
+    ['mitu', 'Mitu 聚合', '聚合酷我曲库，320k，中文覆盖好'],
+    ['kuwo', '酷我', '中文曲库直搜，播放时解析直链'],
+    ['netease', '网易云', '中文曲库，免费曲可播'],
+    ['audius', 'Audius', '英文 / 电子 / 独立音乐'],
+    ['jamendo', 'Jamendo', '独立音乐 / 器乐'],
+  ];
+  let h = '';
+  h += '<div class="proxy-hint">在线音乐原理：不修改飞牛音乐、不写官方数据库，安全接管飞牛音乐的本地接口（可随时「停止并恢复」回到官方直连）。飞牛音乐中照常使用本地曲库，搜索结果会在本地条目后追加在线曲目（标题带来源标记）；点播在线曲目时由 X-Box 代理真实音频流，支持拖动进度与歌词显示。关闭或卸载 X-Box 会自动恢复官方入口。</div>';
+
+  h += '<div class="card" style="margin-bottom:12px"><h3>飞牛音乐接入 ' + badge +
+    '<span class="h-action"><button class="btn btn-sm" onclick="onlineLoadStatus()">刷新状态</button> ' +
+    (running
+      ? '<button class="btn btn-sm" ' + (omBusy ? 'disabled' : '') + ' onclick="onlineToggle(false)">停止并恢复官方直连</button>'
+      : '<button class="btn btn-primary btn-sm" ' + (omBusy ? 'disabled' : '') + ' onclick="onlineToggle(true)">开启在线音乐接管</button>') +
+    '</span></h3>';
+  h += '<div style="display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12px;color:var(--text2)">' +
+    '<span>接入路径：<code>' + esc(st.target || '') + '</code></span>' +
+    '<span>上游：<code>' + esc(st.upstream || '') + '</code></span>' +
+    '<span>官方 socket：' + (st.targetOk ? '正常' : '未检测到') + '</span>' +
+    '<span>已登记在线曲目：' + (st.tracks || 0) + '</span></div>';
+  if(st.error) h += '<div class="proxy-hint" style="margin-top:8px;color:#b45309">上次错误：' + esc(st.error) + '</div>';
+  h += '<div style="display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12px;color:var(--text3);margin-top:6px">' +
+    '<span>合并搜索：' + (stats.search || 0) + ' 次 / 追加 ' + (stats.merged || 0) + ' 首</span>' +
+    '<span>音频流：' + (stats.stream || 0) + ' 次 / ' + Math.round((stats.upBytes || 0) / 1048576) + ' MB</span>' +
+    '<span>歌词：' + (stats.lyric || 0) + ' 次</span></div></div>';
+
+  h += '<div class="card" style="margin-bottom:12px"><h3>在线音源与搜索设置</h3><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px">';
+  srcList.forEach(([k, label, desc]) => {
+    h += '<label style="display:flex;align-items:flex-start;gap:6px;font-size:12px;cursor:pointer">' +
+      '<input type="checkbox" id="om-src-' + k + '" ' + (srcs[k] ? 'checked' : '') + '>' +
+      '<span><b>' + label + '</b><br><span style="color:var(--text3)">' + desc + '</span></span></label>';
+  });
+  h += '</div><div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:10px;font-size:12px">' +
+    '<label>单次最多追加 <input type="number" id="om-limit" min="5" max="100" value="' + (cfg.onlineLimit || 30) + '" style="width:64px"> 首</label>' +
+    '<label>等待在线结果 <input type="number" id="om-timeout" min="2" max="20" value="' + (cfg.timeoutS || 6) + '" style="width:56px"> 秒</label>' +
+    '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="om-tag" ' + (cfg.showSourceTag ? 'checked' : '') + '> 标题显示来源标记（如 [Mitu]）</label>' +
+    '<button class="btn btn-primary btn-sm" onclick="onlineSaveCfg()">保存设置</button></div></div>';
+
+  h += '<div class="card"><h3>在线音乐搜索与试听<span class="h-action" style="font-weight:normal;font-size:11px;color:var(--text3)">与飞牛音乐内搜索结果同源</span></h3>' +
+    '<div style="display:flex;gap:8px;margin-bottom:8px"><input type="text" id="om-q" placeholder="搜索歌曲 / 歌手，例如：周杰伦 晴天" style="flex:1" value="' + esc(omSearchQ) + '" onkeydown="if(event.key===\'Enter\')onlineSearch()">' +
+    '<button class="btn btn-primary btn-sm" ' + (omSearchBusy ? 'disabled' : '') + ' onclick="onlineSearch()">' + (omSearchBusy ? '搜索中…' : '搜索') + '</button></div>';
+  if(omSearchItems.length){
+    h += '<div class="tblwrap"><table class="tbl"><thead><tr><th style="width:86px">来源</th><th>歌曲</th><th style="width:20%">歌手</th><th style="width:9%">时长</th><th style="width:15%">操作</th></tr></thead><tbody>';
+    omSearchItems.forEach(it => {
+      const playing = omPlaying === it.guid;
+      h += '<tr><td><span class="badge badge-green" style="font-size:10px">' + esc(it.label || it.source) + '</span></td>' +
+        '<td style="max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(it.name) + '</td>' +
+        '<td style="max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(it.artist || '') + '</td>' +
+        '<td>' + omDur(it.durMs) + '</td>' +
+        '<td><button class="btn btn-sm" onclick="onlinePlay(\'' + esc(it.guid) + '\')">' + (playing ? '停止' : '试听') + '</button> ' +
+        '<button class="btn btn-primary btn-sm" onclick="onlineDownload(\'' + esc(it.guid) + '\')">下载</button></td></tr>';
+    });
+    h += '</tbody></table></div>';
+  } else if(omSearchQ && !omSearchBusy){
+    h += '<div style="font-size:12px;color:var(--text3)">没有匹配结果，换个关键词试试。</div>';
+  }
+  h += '<div style="margin-top:8px"><audio id="om-audio" controls style="width:100%" onended="omPlaying=\'\';onlineRender();" onerror="omAudioError()"></audio></div>' +
+    '<div style="font-size:11px;color:var(--text3);margin-top:4px">试听走浏览器到 X-Box 的直连通道；若远程访问被中转拦截，可改用「下载」保存后本地播放。</div></div>';
+  pane.innerHTML = h;
+  if(omPlaying){
+    const a = document.getElementById('om-audio');
+    if(a && !a.src){ a.src = omStreamURL(omPlaying); omTryPlay(a); }
+  }
+}
+
+async function onlineLoadStatus(){
+  try{
+    omStatus = await api('/api/online/status');
+    onlineRender();
+  }catch(e){
+    const pane = document.getElementById('media-pane-online');
+    if(pane) pane.innerHTML = '<div class="proxy-hint" style="color:#b45309">读取状态失败：' + esc(e.message) + '</div>';
+  }
+}
+
+async function onlineToggle(enable){
+  if(omBusy) return;
+  omBusy = true; onlineRender();
+  try{
+    omStatus = await api(enable ? '/api/online/enable' : '/api/online/disable', {method:'POST', body:'{}', timeoutMs:20000});
+    toast(enable ? '已开启在线音乐接管' : '已停止并恢复飞牛音乐官方直连', 'ok');
+  }catch(e){
+    toast(e.message, 'err');
+    try{ omStatus = await api('/api/online/status'); }catch(_){}
+  }
+  omBusy = false; onlineRender();
+}
+
+async function onlineSaveCfg(){
+  const sources = {};
+  ['mitu','kuwo','netease','audius','jamendo'].forEach(k => {
+    const el = document.getElementById('om-src-' + k);
+    sources[k] = !!(el && el.checked);
+  });
+  const limitEl = document.getElementById('om-limit');
+  const toEl = document.getElementById('om-timeout');
+  const tagEl = document.getElementById('om-tag');
+  const body = {
+    sources: sources,
+    onlineLimit: parseInt(limitEl ? limitEl.value : '30', 10) || 30,
+    timeoutS: parseInt(toEl ? toEl.value : '6', 10) || 6,
+    showSourceTag: !!(tagEl && tagEl.checked),
+  };
+  try{
+    omStatus = await api('/api/online/config', {method:'POST', body: JSON.stringify(body)});
+    toast('设置已保存', 'ok');
+  }catch(e){ toast(e.message, 'err'); }
+  onlineRender();
+}
+
+async function onlineSearch(){
+  const inp = document.getElementById('om-q');
+  omSearchQ = (inp ? inp.value : '').trim();
+  if(!omSearchQ){ toast('请输入关键词', 'err'); return; }
+  omSearchBusy = true; omSearchItems = []; onlineRender();
+  try{
+    const j = await api('/api/online/search?q=' + encodeURIComponent(omSearchQ), {timeoutMs: 25000});
+    omSearchItems = j.items || [];
+  }catch(e){ toast(e.message, 'err'); }
+  omSearchBusy = false; onlineRender();
+}
+
+function onlinePlay(guid){
+  const a = document.getElementById('om-audio');
+  if(!a) return;
+  if(omPlaying === guid){
+    a.pause(); a.removeAttribute('src'); a.load(); omPlaying = ''; onlineRender(); return;
+  }
+  omPlaying = guid;
+  a.src = omStreamURL(guid);
+  omTryPlay(a);
+  onlineRender();
+}
+
+function omAudioError(){
+  if(omPlaying){ toast('试听失败：链接不可直连时可改用下载', 'err'); }
+}
+
+async function onlineDownload(guid){
+  try{
+    const j = await api('/api/online/download', {method:'POST', body: JSON.stringify({guid: guid}), timeoutMs: 25000});
+    toast(j.msg || '已加入下载列表', j.dup ? '' : 'ok');
+  }catch(e){ toast(e.message, 'err'); }
 }
 
 /* ---------- 目录选择器（媒体管理专用） ---------- */

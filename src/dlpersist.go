@@ -189,6 +189,8 @@ func dlPersistHandleExit() {
 		signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
 		<-ch
 		dlPersistWrite()
+		// 在线音乐：退出前把飞牛音乐 socket 恢复原位，避免官方音乐不可用
+		onlineMusicShutdown()
 		os.Exit(0)
 	}()
 }
