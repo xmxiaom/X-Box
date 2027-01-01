@@ -2751,7 +2751,7 @@ async function checkUpdate(){
   document.getElementById('upd-status').innerHTML = '<span class="badge badge-blue">检查中</span>';
   document.getElementById('upd-body').innerHTML = '<div class="empty"><span class="spin spin-dark"></span> 正在连接 Gitee 查询最新版本…</div>';
   try{
-    const j = await api('/api/update/check');
+    const j = await api('/api/update/check?force=1');
     renderUpdate(j.update||{});
   }catch(e){
     document.getElementById('upd-latest').textContent = '—';

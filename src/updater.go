@@ -21,7 +21,11 @@ import (
 )
 
 const (
-	giteeRepo       = "xiaomao8/X-Box"
+	giteeRepo = "xiaomao8/X-Box"
+)
+
+// 更新源地址（var 便于单元测试替换为本地测试服务器）。
+var (
 	giteeReleaseAPI = "https://gitee.com/api/v5/repos/" + giteeRepo + "/releases/latest"
 	// raw manifest：Gitee 仓库源文件，无需认证，是版本检测的主路径
 	giteeRawManifest = "https://gitee.com/" + giteeRepo + "/raw/main/pkg/manifest"
@@ -117,18 +121,42 @@ func fmtGhTime(s string) string {
 	return s
 }
 
+const updUserAgent = "X-Box-Updater/1.0"
+
+// updGet 更新检查专用 GET：统一 UA、限制响应体大小；Gitee raw 重定向链偶发空响应，
+// 允许重试 tries 次。
+func updGet(target string, tries int) ([]byte, bool) {
+	if tries < 1 {
+		tries = 1
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	for i := 0; i < tries; i++ {
+		req, err := http.NewRequest("GET", target, nil)
+		if err == nil {
+			req.Header.Set("User-Agent", updUserAgent)
+			req.Header.Set("Accept", "*/*")
+			resp, rerr := client.Do(req)
+			if rerr == nil {
+				b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK && len(b) > 0 {
+					return b, true
+				}
+			}
+		}
+		if i+1 < tries {
+			time.Sleep(time.Duration(400*(i+1)) * time.Millisecond)
+		}
+	}
+	return nil, false
+}
+
 // fetchRawVersion 从 raw manifest 读取远程版本号（无限流主路径）。
 func fetchRawVersion() string {
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(giteeRawManifest)
-	if err != nil || resp.StatusCode != 200 {
-		if resp != nil {
-			resp.Body.Close()
-		}
+	b, ok := updGet(giteeRawManifest, 2)
+	if !ok {
 		return ""
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	m := regexp.MustCompile(`(?m)^version\s*=\s*([0-9][0-9.]*)`).FindSubmatch(b)
 	if len(m) < 2 {
 		return ""
@@ -144,107 +172,80 @@ func checkUpdate() UpdateInfo {
 	atomic.StoreInt64(&updateInProgress, 1)
 	defer atomic.StoreInt64(&updateInProgress, 0)
 
-	// 1) 主路径：raw manifest 版本（无 API 限流）
-	latest := fetchRawVersion()
-	if latest != "" {
-		info.Latest = latest
-		info.Source = "raw-manifest"
-		info.HasUpdate = compareVer(latest, version) > 0
-		if !info.HasUpdate {
-			info.Note = "已是最新版本"
+	// 1) 两条来源都取：raw manifest（无限流，但 Gitee 仓库代码同步/缓存可能滞后）
+	//    与 releases/latest（权威，匿名可能被限流）——取版本号较高者，避免任一来源
+	//    滞后把「有新版本」误判成「已是最新」。
+	rawLatest := fetchRawVersion()
+	rel, apiNote := fetchLatestRelease()
+	apiLatest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+
+	latest, src := rawLatest, "raw-manifest"
+	if apiLatest != "" && compareVer(apiLatest, latest) > 0 {
+		latest, src = apiLatest, "release-api"
+	}
+	if latest == "" {
+		if apiNote == "" {
+			apiNote = "未获取到远程版本号（稍后再试）"
 		}
-	} else {
-		// 2) 回退：releases/latest API（可能触发匿名限流 60 次/小时）
-		info = checkUpdateViaAPI(info)
+		info.Note = apiNote
+		return info
+	}
+	info.Latest = latest
+	info.Source = src
+	info.HasUpdate = compareVer(latest, version) > 0
+	if !info.HasUpdate {
+		info.Note = "已是最新版本"
+		return info
 	}
 
-	// 3) 有新版本时补充 Release 详情（说明/发布时间）；API 失败不影响判定，
-	//    下载 URL 按约定规则拼出（release 页面本身不限流）
-	if info.HasUpdate && info.Latest != "" {
-		if rel, ok := fetchLatestRelease(); ok {
-			info.Notes = strings.TrimSpace(rel.Body)
-			info.PublishedAt = fmtGhTime(rel.PublishedAt)
-			for _, a := range rel.Assets {
-				if strings.HasSuffix(a.Name, ".fpk") {
-					info.AssetName = a.Name
-					info.DownloadURL = giteeDownloadURL(a, "v"+info.Latest)
-					break
-				}
+	// 2) 有新版本时补充 Release 详情（说明/发布时间/资产）
+	if rel.TagName != "" {
+		info.Notes = strings.TrimSpace(rel.Body)
+		info.PublishedAt = fmtGhTime(rel.PublishedAt)
+		if info.PublishedAt == "" {
+			info.PublishedAt = fmtGhTime(rel.CreatedAt)
+		}
+		for _, a := range rel.Assets {
+			if strings.HasSuffix(a.Name, ".fpk") {
+				info.AssetName = a.Name
+				info.DownloadURL = giteeDownloadURL(a, "v"+latest)
+				break
 			}
-		} else {
-			info.Note = "未能获取 Release 详情，下载地址按版本号推断"
 		}
-		if info.DownloadURL == "" {
-			info.AssetName = "X-Box.fpk"
-			info.DownloadURL = fmt.Sprintf("https://gitee.com/%s/releases/download/v%s/X-Box.fpk", giteeRepo, info.Latest)
-		}
+	} else {
+		info.Note = "未能获取 Release 详情，下载地址按版本号推断"
+	}
+	if info.DownloadURL == "" {
+		info.AssetName = "X-Box.fpk"
+		info.DownloadURL = fmt.Sprintf("https://gitee.com/%s/releases/download/v%s/X-Box.fpk", giteeRepo, latest)
 	}
 	return info
 }
 
-// checkUpdateViaAPI releases/latest API 路径（raw 失败时的回退）。
-func checkUpdateViaAPI(info UpdateInfo) UpdateInfo {
+// fetchLatestRelease 取最新 Release 详情；失败时返回空结构与原因说明。
+func fetchLatestRelease() (ghRelease, string) {
+	var rel ghRelease
 	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(giteeReleaseAPI)
+	req, err := http.NewRequest("GET", giteeReleaseAPI, nil)
 	if err != nil {
-		info.Note = "无法连接 Gitee（网络或 DNS 异常）：" + err.Error()
-		return info
+		return rel, "Gitee 查询失败：" + err.Error()
+	}
+	req.Header.Set("User-Agent", updUserAgent)
+	resp, err := client.Do(req)
+	if err != nil {
+		return rel, "无法连接 Gitee（网络或 DNS 异常）：" + err.Error()
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 404 {
-		info.Note = "Gitee 仓库尚未发布任何 Release（维护者发版后即可检测更新）"
-		return info
+		return rel, "Gitee 仓库尚未发布任何 Release（维护者发版后即可检测更新）"
 	}
 	if resp.StatusCode != 200 {
-		info.Note = fmt.Sprintf("Gitee 查询失败（HTTP %d，仓库是否公开？可稍后再试）", resp.StatusCode)
-		return info
+		return rel, fmt.Sprintf("Gitee 查询失败（HTTP %d，仓库是否公开？可稍后再试）", resp.StatusCode)
 	}
-	var rel ghRelease
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
-		info.Note = "Gitee 响应解析失败：" + err.Error()
-		return info
+		return rel, "Gitee 响应解析失败：" + err.Error()
 	}
-	info.Source = "release-api"
-	info.Latest = strings.TrimPrefix(rel.TagName, "v")
-	info.Notes = strings.TrimSpace(rel.Body)
-	info.PublishedAt = fmtGhTime(rel.PublishedAt)
-	if info.PublishedAt == "" {
-		info.PublishedAt = fmtGhTime(rel.CreatedAt)
-	}
-	for _, a := range rel.Assets {
-		if strings.HasSuffix(a.Name, ".fpk") {
-			info.AssetName = a.Name
-			info.DownloadURL = giteeDownloadURL(a, "v"+info.Latest)
-			break
-		}
-	}
-	if info.Latest == "" {
-		info.Note = "Release 无有效版本号"
-		return info
-	}
-	info.HasUpdate = compareVer(info.Latest, version) > 0
-	if !info.HasUpdate {
-		info.Note = "已是最新版本"
-	}
-	return info
-}
-
-// fetchLatestRelease 取最新 Release 详情（限流/失败返回 ok=false，不影响主判定）。
-func fetchLatestRelease() (ghRelease, bool) {
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(giteeReleaseAPI)
-	if err != nil || resp.StatusCode != 200 {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return ghRelease{}, false
-	}
-	defer resp.Body.Close()
-	var rel ghRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
-		return ghRelease{}, false
-	}
-	return rel, true
+	return rel, ""
 }
 
 // updateDownloadDir fpk 默认下载目录：优先应用自身数据目录（XBOX_DATA，fnOS pkgvar，
@@ -316,10 +317,12 @@ func updateDirCandidates() []string {
 	return out
 }
 
-// handleUpdateCheck GET /api/update/check（5 分钟缓存，避免频繁打 GitHub）。
+// handleUpdateCheck GET /api/update/check（5 分钟缓存，避免频繁打 Gitee；
+// force=1 跳过缓存——用户手动点「检查更新」时立即重新查询）。
 func handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "1"
 	updateCacheMu.Lock()
-	if !updateCacheAt.IsZero() && time.Since(updateCacheAt) < 5*time.Minute {
+	if !force && !updateCacheAt.IsZero() && time.Since(updateCacheAt) < 5*time.Minute {
 		info := updateCache
 		updateCacheMu.Unlock()
 		ok(w, map[string]any{"update": info, "cached": true})
