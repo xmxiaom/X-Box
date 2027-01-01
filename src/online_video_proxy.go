@@ -1431,13 +1431,11 @@ func (o *onlineVideo) ovPlaylistTry(ctx context.Context, mg, streamURL string, d
 		if o.snapshotConfig().AdFilter && ovLooksAdLoopHLS(text) {
 			return "", "", "", fmt.Errorf("线路返回的是循环广告占位清单")
 		}
-		// 主清单：预检第一个子清单（子清单失效/循环广告时同样换线，原生播放器不会自己换）
+		// 主清单：预检第一个子清单，只有明确是循环广告占位才换线；
+		// 网络错误/403/超时不算坏线（否则会把正常线路误判，客户端直接「播放出错」）
 		if depth < 1 && strings.Contains(text, "#EXT-X-STREAM-INF") && o.snapshotConfig().AdFilter {
-			if v := ovFirstVariantURL(text, base); v != "" {
-				sub, _, sk, serr := o.ovPlaylistTry(ctx, mg, v, depth+1)
-				if serr != nil || sk != "hls" || ovLooksAdLoopHLS(sub) {
-					return "", "", "", fmt.Errorf("线路子清单不可用或为循环广告")
-				}
+			if v := ovFirstVariantURL(text, base); v != "" && o.ovSubLooksAdLoop(ctx, v) {
+				return "", "", "", fmt.Errorf("线路子清单为循环广告占位")
 			}
 		}
 		return text, base, "hls", nil
@@ -1456,6 +1454,33 @@ func (o *onlineVideo) ovPlaylistTry(ctx context.Context, mg, streamURL string, d
 	}
 	// 直链媒体（video/mp4 等）
 	return "", "", "mp4", nil
+}
+
+// ovSubLooksAdLoop 预检子清单是否循环广告占位：只在能成功取到且为 m3u8 时判断，
+// 取不到（网络/403/超时）一律返回 false，绝不因此把正常线路判坏。
+func (o *onlineVideo) ovSubLooksAdLoop(ctx context.Context, u string) bool {
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		return false
+	}
+	ovSetMediaHeaders(req, u)
+	resp, err := ovStreamHTTP.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return false
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return false
+	}
+	t := bytes.TrimSpace(b)
+	if !bytes.HasPrefix(t, []byte("#EXTM3U")) {
+		return false
+	}
+	return ovLooksAdLoopHLS(string(t))
 }
 
 // ovFirstVariantURL 取 master 清单里第一个变体（#EXT-X-STREAM-INF 后的 URI）的绝对地址
@@ -1787,12 +1812,8 @@ func (o *onlineVideo) ovServeDirect(w http.ResponseWriter, r *http.Request, mg s
 		return
 	}
 	if wrapper == "HLS" {
-		if strings.HasPrefix(r.URL.Path, "/v/api/v1/media/range/") {
-			// 手机原生 App（Flutter）直接 GET media/range/<mg>：不走 302，直接回改写后的清单，
-			// 避免不跟随重定向/期望 200 清单的播放器起播失败
-			o.ovServePlaylist(w, r, mg)
-			return
-		}
+		// 手机原生 App（Flutter）直接 GET media/range/<mg> 时依赖 302 跳到播放清单再由
+		// 播放器取流（返回 200 清单文本会被 App 当媒体文件解析 → 播放出错），不要直接回内容
 		http.Redirect(w, r, ovOnlinePrefix+"/"+url.PathEscape(mg)+"/main.m3u8", http.StatusFound)
 		return
 	}

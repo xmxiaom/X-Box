@@ -531,6 +531,25 @@ func ovTrimWinsLocked() {
 }
 
 // ovWinSlice 取窗口内一页（调用方持 ovHugeMu）
+// ovWinPeekRange 无抓取地窥视窗口当前已有内容（窗口不存在/正在构建/过期时 ok=false）。
+// 手机端首屏：窗口里已有足够多条目时直接返回，不必每次都等一轮抓取。
+func ovWinPeekRange(key string, offset, size int) ([]*ovTitle, int, bool) {
+	if size <= 0 {
+		size = 22
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	ovHugeMu.Lock()
+	defer ovHugeMu.Unlock()
+	w := ovWinMap[key]
+	if w == nil || w.building || time.Since(w.at) > ovHugeWinTTL {
+		return nil, 0, false
+	}
+	rows, total := ovWinSlice(w, offset, size)
+	return rows, total, true
+}
+
 func ovWinSlice(w *ovWindow, offset, size int) ([]*ovTitle, int) {
 	total := len(w.titles)
 	if w.hasMore {
@@ -557,6 +576,15 @@ func ovWinSlice(w *ovWindow, offset, size int) ([]*ovTitle, int) {
 // ovWinGet 取某分类窗口的一页；必要时向资源站深翻到足够条数。
 // filter 可为 nil（按分类类型查询时无需再过滤）。
 func (o *onlineVideo) ovWinGet(ctx context.Context, key string, routes []ovRoute, filter func(*ovTitle) bool, offset, size int) ([]*ovTitle, int) {
+	return o.ovWinGetBudget(ctx, key, routes, filter, offset, size, ovHugeBudget)
+}
+
+// ovWinGetBudget 与 ovWinGet 相同，但本次抓取预算可指定（手机端首屏不能久等：
+// 给较短预算，超时先返回已到达的结果，窗口里的内容保留供下次请求继续补齐）。
+func (o *onlineVideo) ovWinGetBudget(ctx context.Context, key string, routes []ovRoute, filter func(*ovTitle) bool, offset, size int, budget time.Duration) ([]*ovTitle, int) {
+	if budget <= 0 {
+		budget = ovHugeBudget
+	}
 	if size <= 0 {
 		size = 22
 	}
@@ -592,7 +620,7 @@ func (o *onlineVideo) ovWinGet(ctx context.Context, key string, routes []ovRoute
 		ovHugeMu.Unlock()
 
 		// 用独立 ctx（shield）抓取：客户端断开不产生半截窗口
-		fctx, cancel := context.WithTimeout(context.Background(), ovHugeBudget)
+		fctx, cancel := context.WithTimeout(context.Background(), budget)
 		o.ovWinFill(fctx, w, routes, filter, offset+size)
 		cancel()
 

@@ -102,10 +102,6 @@ func ovLooksAdLoopHLS(text string) bool {
 	if len(uris) >= 6 && len(uniq) <= 3 && len(uris) >= len(uniq)*3 {
 		return true
 	}
-	// 半重复（同一广告序列循环两遍以上）：唯一数 <= 6 且总段数 >= 12 且明显重复
-	if len(uris) >= 12 && len(uniq) <= 6 && len(uris)*10 >= len(uniq)*25 {
-		return true
-	}
 	return false
 }
 
