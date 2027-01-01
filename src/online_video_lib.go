@@ -747,7 +747,7 @@ func ovWriteItemList(w http.ResponseWriter, mdbName string, total int, rows []an
 
 const (
 	ovMobileFullSize   = 1400             // 手机端一次全量下发上限（与窗口缓存上限一致）
-	ovMobileFullBudget = 10 * time.Second // 手机端首屏同步全量抓取预算
+	ovMobileFullBudget = 15 * time.Second // 手机端首屏同步全量抓取预算（App 端请求可等 30s+）
 )
 
 // ovIsMobileClient 是否手机原生端（Android/iOS/鸿蒙等 Flutter 客户端）。
@@ -802,22 +802,48 @@ func (o *onlineVideo) ovMobPrefetchFull(key string, routes []ovRoute, catKey str
 	if have >= ovMobileFullSize {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	if catKey != "" {
-		_, _ = o.ovCatPageBudget(ctx, catKey, have, ovMobileFullSize, 25*time.Second)
+		_, _ = o.ovCatPageBudget(ctx, catKey, 0, ovMobileFullSize, 35*time.Second)
 		return
 	}
-	_, _ = o.ovWinGetBudget(ctx, key, routes, nil, have, ovMobileFullSize, 25*time.Second)
+	_, _ = o.ovWinGetBudget(ctx, key, routes, nil, 0, ovMobileFullSize, 35*time.Second)
 }
 
-// ovHandleFineListMob 手机端海量细分类片单：全量抓取、固定排序、整墙返回
-func (o *onlineVideo) ovHandleFineListMob(w http.ResponseWriter, r *http.Request, catKey, name string) {
+// ovMobileSlice 手机端片单切片：对当前全量窗口做固定排序（片名→年份→源名）后，
+// 首屏（offset==0）返回整墙全量，翻页（offset>0）按偏移返回数量为 pageSize 的续页，
+// 保证「每次进入都是同一份全量、滑到底继续加载不换批」。
+func ovMobileSlice(all []*ovTitle, total, offset, pageSize int) ([]*ovTitle, int) {
+	if total < len(all) {
+		total = len(all)
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(all) {
+		offset = len(all)
+	}
+	if offset == 0 {
+		return all, total
+	}
+	if pageSize <= 0 {
+		pageSize = 30
+	}
+	hi := offset + pageSize
+	if hi > len(all) {
+		hi = len(all)
+	}
+	return all[offset:hi], total
+}
+
+// ovHandleFineListMob 手机端海量细分类片单：全量抓取、固定排序；首屏整墙全量，翻页按偏移续给
+func (o *onlineVideo) ovHandleFineListMob(w http.ResponseWriter, r *http.Request, catKey, name string, offset, pageSize int) {
 	if _, ok := ovHugeLibByKey(catKey); !ok || !o.snapshotConfig().HugeLibraryEnabled {
 		ovWriteItemList(w, name, 0, []any{})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	idx := o.ovFineIndexCached(ctx)
 	fk := catKey + "|" + name
@@ -828,9 +854,14 @@ func (o *onlineVideo) ovHandleFineListMob(w http.ResponseWriter, r *http.Request
 	}
 	guid := ovFineGUID(catKey, name)
 	wkey := "fine|" + fk
+	// 翻页续给：窗口已覆盖到 offset 就不用再同步等待抓取
 	rowsT, total := o.ovWinGetBudget(ctx, wkey, routes, nil, 0, ovMobileFullSize, ovMobileFullBudget)
+	if offset > 0 && offset < len(rowsT) {
+		total = len(rowsT)
+	}
 	go o.ovMobPrefetchFull(wkey, routes, "", len(rowsT))
 	ovSortTitlesFull(rowsT)
+	rowsT, total = ovMobileSlice(rowsT, total, offset, pageSize)
 	rows := make([]any, 0, len(rowsT))
 	for _, t := range rowsT {
 		rows = append(rows, ovBuildLibTitleCardFor(t, guid, name))
@@ -838,9 +869,9 @@ func (o *onlineVideo) ovHandleFineListMob(w http.ResponseWriter, r *http.Request
 	ovWriteItemList(w, name, total, rows)
 }
 
-// ovHandleCatListMob 手机端 6 个分类片单：全量抓取、固定排序、整墙返回
-func (o *onlineVideo) ovHandleCatListMob(w http.ResponseWriter, r *http.Request, cat ovLibCategory) {
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+// ovHandleCatListMob 手机端 6 个分类片单：全量抓取、固定排序；首屏整墙全量，翻页按偏移续给
+func (o *onlineVideo) ovHandleCatListMob(w http.ResponseWriter, r *http.Request, cat ovLibCategory, offset, pageSize int) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	var titles []*ovTitle
 	var total int
@@ -860,6 +891,7 @@ func (o *onlineVideo) ovHandleCatListMob(w http.ResponseWriter, r *http.Request,
 		go o.ovMobPrefetchFull("", nil, cat.Key, len(titles))
 	}
 	ovSortTitlesFull(titles)
+	titles, total = ovMobileSlice(titles, total, offset, pageSize)
 	rows := make([]any, 0, len(titles))
 	for _, t := range titles {
 		rows = append(rows, ovBuildLibTitleCard(t, cat))
@@ -957,9 +989,9 @@ func (o *onlineVideo) ovHandleItemList(w http.ResponseWriter, r *http.Request, b
 		return
 	}
 	if catKey, name, ok := ovParseFineGUID(target); ok {
-		if ovIsMobileClient(r) && offset == 0 {
-			// 手机端 App 不会翻页：一次给一大批（重复请求换下一批）
-			o.ovHandleFineListMob(w, r, catKey, name)
+		if ovIsMobileClient(r) {
+			// 手机端片单：按源全量抓取、固定排序；首屏给整墙快照，翻页请求按偏移续给
+			o.ovHandleFineListMob(w, r, catKey, name, offset, pageSize)
 		} else {
 			o.ovHandleFineList(w, r, catKey, name, offset, pageSize)
 		}
@@ -970,9 +1002,9 @@ func (o *onlineVideo) ovHandleItemList(w http.ResponseWriter, r *http.Request, b
 		o.forward(w, r, body)
 		return
 	}
-	// 手机端片单节点：App 只发一次 page=1，一次给一大批（重复请求换下一批）
-	if ovIsMobileClient(r) && offset == 0 {
-		o.ovHandleCatListMob(w, r, cat)
+	// 手机端片单节点：按源全量抓取、固定排序；首屏给整墙，翻页请求按偏移续给
+	if ovIsMobileClient(r) {
+		o.ovHandleCatListMob(w, r, cat, offset, pageSize)
 		return
 	}
 	// 测试注入：直接返回给定片单

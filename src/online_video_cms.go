@@ -391,15 +391,17 @@ func ovLineDirectScore(l ovLine) int {
 // ovDetectType 判定飞牛影视条目类型（Movie / TV）
 func ovDetectType(t *ovTitle) string {
 	tn := t.TypeName
-	if strings.Contains(tn, "剧") || strings.Contains(tn, "综艺") || strings.Contains(tn, "动漫") || strings.Contains(tn, "动画") {
-		return "TV"
-	}
-	if strings.Contains(tn, "电影") || strings.Contains(tn, "片") {
-		// 「纪录」等仍可能是剧集，看集数
+	// 以「片」结尾的分类一律视为电影类（喜剧片/剧情片/动作片/动画片/纪录片/电影…）：
+	// 注意「喜剧片」「剧情片」含「剧」字，必须先判「片」再判「剧」，否则会被误判成 TV，
+	// 手机端按剧集流程打开单集电影会直接播放失败。集数 > 1 的（如多集动画片）仍按 TV。
+	if strings.HasSuffix(tn, "片") {
 		if ovMaxEpisodes(t) > 1 {
 			return "TV"
 		}
 		return "Movie"
+	}
+	if strings.Contains(tn, "剧") || strings.Contains(tn, "综艺") || strings.Contains(tn, "动漫") || strings.Contains(tn, "动画") {
+		return "TV"
 	}
 	if ovMaxEpisodes(t) > 1 {
 		return "TV"
