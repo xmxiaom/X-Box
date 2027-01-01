@@ -94,6 +94,7 @@ func ovClearLibCaches() {
 	ovTypeCacheMap = map[string]ovTypeCacheEntry{}
 	ovLibMu.Unlock()
 	ovClearHugeCaches()
+	ovClearPlaylistCache()
 }
 
 // ovSourceClasses 取某资源站的分类列表（ac=list 的 class 数组，缓存 30 分钟）。

@@ -97,6 +97,13 @@ type onlineVideo struct {
 
 	upstreamCli *http.Client
 	errLog      []string // 最近播放/解析错误（最多 8 条，供面板诊断）
+
+	// 成品清单缓存（v1.3.155）：按 mg 缓存已过滤/改写/带解密参数的 main.m3u8，
+	// 配合 play/info、play/play、stream 的后台预热，缩短手机端首字节等待。
+	plMu    sync.Mutex
+	plCache map[string]ovPLCacheEntry
+	plFly   map[string]chan struct{}
+
 	// 测试注入点
 	searchHook func(ctx context.Context, q string) []*ovTitle
 	libHook    func(ctx context.Context, catKey string) ([]*ovTitle, int)
