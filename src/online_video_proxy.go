@@ -1081,7 +1081,24 @@ func (o *onlineVideo) ovPlayLink(r *http.Request, mg, wrapper string) string {
 	if wrapper == "MP4" {
 		ep = "direct"
 	}
-	return ovOnlinePrefix + "/" + url.PathEscape(mg) + "/" + ep
+	path := ovOnlinePrefix + "/" + url.PathEscape(mg) + "/" + ep
+	// 鸿蒙端原生播放器不会把相对 play_link 补全成完整地址（参考实现同款修复），
+	// 对鸿蒙返回按当前请求 Host 构造的绝对地址；其余端保持根相对路径。
+	ua := strings.ToLower(r.Header.Get("User-Agent"))
+	if strings.Contains(ua, "com.trim.media.ohar") || strings.Contains(ua, "openharmony") ||
+		strings.Contains(ua, "harmonyos") || strings.Contains(ua, " ohar") || strings.HasSuffix(ua, "ohar") {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+			scheme = proto
+		}
+		if host := strings.TrimSpace(r.Host); host != "" {
+			return scheme + "://" + host + path
+		}
+	}
+	return path
 }
 
 // handlePlayPlay POST /v/api/v1/play/play
@@ -1363,6 +1380,15 @@ func (o *onlineVideo) ovServePlaylist(w http.ResponseWriter, r *http.Request, mg
 		}
 		text, base, kind, err := o.ovPlaylistTry(ctx, mg, candidates[i], 0)
 		if err == nil && kind == "hls" {
+			// 主清单拍平：部分手机端（iOS 1.13 等）不跟随 master 变体，直接取
+			// 第一个子清单的媒体清单返回；Web/TV 的 hls.js 播媒体清单同样正常。
+			if strings.Contains(text, "#EXT-X-STREAM-INF") {
+				if v := ovFirstVariantURL(text, base); v != "" {
+					if vt, vb, vk, verr := o.ovPlaylistTry(ctx, mg, v, 1); verr == nil && vk == "hls" && !strings.Contains(vt, "#EXT-X-STREAM-INF") {
+						text, base = vt, vb
+					}
+				}
+			}
 			// 去广告 + 补 ENDLIST 后再改写分片地址（清单级处理，不改正片）
 			if o.snapshotConfig().AdFilter {
 				if out, changed := ovFilterHLSAds(text); changed {

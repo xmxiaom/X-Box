@@ -21,9 +21,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -739,27 +739,15 @@ func ovWriteItemList(w http.ResponseWriter, mdbName string, total int, rows []an
 //
 // 手机原生 App（Android/iOS）打开「片单」类目录节点（6 个分类 / 海量细分类）时，
 // 只发一次 page=1 的 item/list，之后滑动到底也不会发 page=2（实测与 fnmedia-ext
-// 的 #127 一致）——只按一页 22~30 条返回时海报墙就只显示 30 个左右。
-// 处理：手机端首屏一次给一大批（ovMobileBatchSize），给不够也先返回已有的；
-// 同一设备对同一节点再次 page=1（下拉刷新）视为换批，游标推进返回下一批，
-// 滑完/到底后自动回到第一批。Web/TV 仍按原有分页逻辑，不受影响。
+// 的 #127 一致）——按一页 22~30 条返回时海报墙就只显示 30 个左右。
+// 处理（v1.3.153）：手机端一次全量下发——按源把该分类的所有影片抓齐（上限与
+// 窗口缓存一致），按片名固定排序后整墙返回；每次进入/刷新都是同一份全量列表，
+// 不再按批次随机给。首次进入同步抓取有预算上限，后台继续补齐，刷新即得全量。
+// Web/TV 仍按原有分页逻辑，不受影响。
 
 const (
-	ovMobileBatchSize  = 300             // 手机端单次返回上限
-	ovMobileBatchTTL   = 5 * time.Minute // 批次游标有效期（超时视为重新进入）
-	ovMobileFillBudget = 3 * time.Second // 手机端首屏同步填充预算（App 对等待敏感，先给已到达的一大页）
-	ovMobileQuickMin   = 80              // 窗口已有这么多条时直接秒回，不再抓取
-	ovMobCursorCap     = 200             // 游标表上限
-)
-
-type ovMobCursor struct {
-	next int
-	at   time.Time
-}
-
-var (
-	ovMobMu      sync.Mutex
-	ovMobCursors = map[string]*ovMobCursor{}
+	ovMobileFullSize   = 1400             // 手机端一次全量下发上限（与窗口缓存上限一致）
+	ovMobileFullBudget = 10 * time.Second // 手机端首屏同步全量抓取预算
 )
 
 // ovIsMobileClient 是否手机原生端（Android/iOS/鸿蒙等 Flutter 客户端）。
@@ -782,8 +770,8 @@ func ovIsMobileClient(r *http.Request) bool {
 		return false
 	}
 	for _, k := range []string{
-		"com.trim.media.ios", "com.trim.app.ios", "iphone", "ipad",
-		"dalvik", "okhttp", "android", "dart/", "flutter/",
+		"com.trim.media.ios", "com.trim.app.ios", "com.trim.media", "iphone", "ipad",
+		"dalvik", "okhttp", "android", "dart/", "flutter/", "alamofire",
 		"com.trim.media.ohar", "openharmony", "harmonyos",
 	} {
 		if strings.Contains(ua, k) {
@@ -793,69 +781,37 @@ func ovIsMobileClient(r *http.Request) bool {
 	return false
 }
 
-// ovMobBatchKey 批次游标键：设备 IP + UA 前缀 + 节点 guid（不同设备互不影响）
-func ovMobBatchKey(r *http.Request, target string) string {
-	ip := ""
-	if r != nil {
-		if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xf != "" {
-			ip = strings.TrimSpace(strings.Split(xf, ",")[0])
+// ovSortTitlesFull 手机端全量列表的固定排序：片名 → 年份 → 源名，
+// 同一分类每次进入都是同一份顺序，跨源同名去重由窗口引擎保证。
+func ovSortTitlesFull(ts []*ovTitle) {
+	sort.SliceStable(ts, func(i, j int) bool {
+		a, b := ts[i], ts[j]
+		if a.Name != b.Name {
+			return a.Name < b.Name
 		}
-		if ip == "" {
-			ip = strings.TrimSpace(r.Header.Get("X-Real-IP"))
+		if a.Year != b.Year {
+			return a.Year < b.Year
 		}
-		if ip == "" {
-			ip = r.RemoteAddr
-		}
-		if h, _, err := net.SplitHostPort(ip); err == nil {
-			ip = h
-		}
-		ua := r.Header.Get("User-Agent")
-		if len(ua) > 48 {
-			ua = ua[:48]
-		}
-		return ip + "|" + ua + "|" + target
+		return a.SourceName < b.SourceName
+	})
+}
+
+// ovMobPrefetchFull 后台把手机端全量窗口补齐到上限：下次进入/刷新即得全量
+func (o *onlineVideo) ovMobPrefetchFull(key string, routes []ovRoute, catKey string, have int) {
+	defer func() { _ = recover() }()
+	if have >= ovMobileFullSize {
+		return
 	}
-	return target
-}
-
-// ovMobBatchNext 当前节点已给到的偏移（同一设备 5 分钟内有效）
-func ovMobBatchNext(r *http.Request, target string) int {
-	key := ovMobBatchKey(r, target)
-	ovMobMu.Lock()
-	defer ovMobMu.Unlock()
-	if c := ovMobCursors[key]; c != nil && time.Since(c.at) < ovMobileBatchTTL {
-		return c.next
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if catKey != "" {
+		_, _ = o.ovCatPageBudget(ctx, catKey, have, ovMobileFullSize, 25*time.Second)
+		return
 	}
-	return 0
+	_, _ = o.ovWinGetBudget(ctx, key, routes, nil, have, ovMobileFullSize, 25*time.Second)
 }
 
-// ovMobBatchCommit 记录下一批起始偏移
-func ovMobBatchCommit(r *http.Request, target string, next int) {
-	key := ovMobBatchKey(r, target)
-	ovMobMu.Lock()
-	defer ovMobMu.Unlock()
-	if len(ovMobCursors) >= ovMobCursorCap {
-		now := time.Now()
-		for k, c := range ovMobCursors {
-			if now.Sub(c.at) > ovMobileBatchTTL {
-				delete(ovMobCursors, k)
-			}
-		}
-		if len(ovMobCursors) >= ovMobCursorCap {
-			ovMobCursors = map[string]*ovMobCursor{}
-		}
-	}
-	ovMobCursors[key] = &ovMobCursor{next: next, at: time.Now()}
-}
-
-// ovResetMobBatch 清空批次游标（测试用）
-func ovResetMobBatch() {
-	ovMobMu.Lock()
-	ovMobCursors = map[string]*ovMobCursor{}
-	ovMobMu.Unlock()
-}
-
-// ovHandleFineListMob 手机端海量细分类片单：一次给一大批，重复请求换下一批
+// ovHandleFineListMob 手机端海量细分类片单：全量抓取、固定排序、整墙返回
 func (o *onlineVideo) ovHandleFineListMob(w http.ResponseWriter, r *http.Request, catKey, name string) {
 	if _, ok := ovHugeLibByKey(catKey); !ok || !o.snapshotConfig().HugeLibraryEnabled {
 		ovWriteItemList(w, name, 0, []any{})
@@ -871,18 +827,10 @@ func (o *onlineVideo) ovHandleFineListMob(w http.ResponseWriter, r *http.Request
 		return
 	}
 	guid := ovFineGUID(catKey, name)
-	start := ovMobBatchNext(r, guid)
-	size := ovMobileBatchSize
 	wkey := "fine|" + fk
-	rowsT, total, okPeek := ovWinPeekRange(wkey, start, size)
-	if !okPeek || len(rowsT) < ovMobileQuickMin {
-		rowsT, total = o.ovWinGetBudget(ctx, wkey, routes, nil, start, size, ovMobileFillBudget)
-	}
-	if len(rowsT) == 0 && start > 0 {
-		start = 0
-		rowsT, total = o.ovWinGetBudget(ctx, wkey, routes, nil, 0, size, ovMobileFillBudget)
-	}
-	ovMobBatchCommit(r, guid, start+len(rowsT))
+	rowsT, total := o.ovWinGetBudget(ctx, wkey, routes, nil, 0, ovMobileFullSize, ovMobileFullBudget)
+	go o.ovMobPrefetchFull(wkey, routes, "", len(rowsT))
+	ovSortTitlesFull(rowsT)
 	rows := make([]any, 0, len(rowsT))
 	for _, t := range rowsT {
 		rows = append(rows, ovBuildLibTitleCardFor(t, guid, name))
@@ -890,51 +838,28 @@ func (o *onlineVideo) ovHandleFineListMob(w http.ResponseWriter, r *http.Request
 	ovWriteItemList(w, name, total, rows)
 }
 
-// ovHandleCatListMob 手机端 6 个分类片单：一次给一大批，重复请求换下一批
+// ovHandleCatListMob 手机端 6 个分类片单：全量抓取、固定排序、整墙返回
 func (o *onlineVideo) ovHandleCatListMob(w http.ResponseWriter, r *http.Request, cat ovLibCategory) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	start := ovMobBatchNext(r, cat.GUID)
-	size := ovMobileBatchSize
 	var titles []*ovTitle
 	var total int
 	if o.libHook != nil {
-		// 测试注入：按批次切片返回
+		// 测试注入：全量返回
 		all, tot := o.libHook(ctx, cat.Key)
 		total = len(all)
 		if tot > total {
 			total = tot
 		}
-		lo := start
-		if lo > len(all) {
-			lo = len(all)
+		if len(all) > ovMobileFullSize {
+			all = all[:ovMobileFullSize]
 		}
-		hi := lo + size
-		if hi > len(all) {
-			hi = len(all)
-		}
-		titles = all[lo:hi]
-		if len(titles) == 0 && start > 0 {
-			start = 0
-			hi = size
-			if hi > len(all) {
-				hi = len(all)
-			}
-			titles = all[:hi]
-		}
+		titles = all
 	} else {
-		// 窗口已有足够多的条目时直接秒回（避免每次打开板块都等一轮抓取）
-		if pv, pt, ok := ovWinPeekRange("cat|"+cat.Key, start, size); ok && len(pv) >= ovMobileQuickMin {
-			titles, total = pv, pt
-		} else {
-			titles, total = o.ovCatPageBudget(ctx, cat.Key, start, size, ovMobileFillBudget)
-		}
-		if len(titles) == 0 && start > 0 {
-			start = 0
-			titles, total = o.ovCatPageBudget(ctx, cat.Key, 0, size, ovMobileFillBudget)
-		}
+		titles, total = o.ovCatPageBudget(ctx, cat.Key, 0, ovMobileFullSize, ovMobileFullBudget)
+		go o.ovMobPrefetchFull("", nil, cat.Key, len(titles))
 	}
-	ovMobBatchCommit(r, cat.GUID, start+len(titles))
+	ovSortTitlesFull(titles)
 	rows := make([]any, 0, len(titles))
 	for _, t := range titles {
 		rows = append(rows, ovBuildLibTitleCard(t, cat))
