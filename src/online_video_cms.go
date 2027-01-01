@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -127,6 +128,8 @@ var ovJunkKeywords = []string{
 }
 
 // ovHTTP 在线视频专用 HTTP 客户端（资源站/分享页/播放列表/分片共用）
+// TLS 不校验证书：部分资源站/媒体域证书链不完整（如红牛 hn.bfvvs.com），
+// 开启校验会整源无法播放；这里仅抓公开资源，不发送任何凭据。
 var ovHTTP = &http.Client{
 	Timeout: 18 * time.Second,
 	Transport: &http.Transport{
@@ -136,6 +139,7 @@ var ovHTTP = &http.Client{
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 12 * time.Second,
 		ForceAttemptHTTP2:     false,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
 	},
 }
 
@@ -148,6 +152,7 @@ var ovStreamHTTP = &http.Client{Transport: &http.Transport{
 	MaxIdleConns:          32,
 	IdleConnTimeout:       60 * time.Second,
 	ForceAttemptHTTP2:     false,
+	TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
 }}
 
 // ovUA 资源站请求 UA（部分站校验 UA）

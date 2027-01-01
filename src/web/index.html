@@ -1909,6 +1909,7 @@ function ovideoRender(){
     '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-libfirst" ' + (cfg.libraryFirst !== false ? 'checked' : '') + '> 在线影视库排在本地媒体库前面</label>' +
     '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-first" ' + (cfg.onlineFirst ? 'checked' : '') + '> 搜索结果里在线排在前面</label>' +
     '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-junk" ' + (cfg.filterJunk ? 'checked' : '') + '> 过滤预告 / 解说 / 花絮</label>' +
+    '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="ov-ad" ' + (cfg.adFilter !== false ? 'checked' : '') + '> 播放去广告（剔除片头/插播广告，缺少结束标记的清单补结束标记防循环）</label>' +
     '<label>每关键词最多 <input type="number" id="ov-max" min="1" max="50" value="' + (cfg.maxPerKeyword || 12) + '" style="width:60px"> 部</label>' +
     '<label>等待资源站 <input type="number" id="ov-time" min="2" max="20" value="' + (cfg.timeoutS || 6) + '" style="width:56px"> 秒</label>' +
     '<button class="btn btn-primary btn-sm" onclick="ovideoSaveCfg()">保存设置</button></div></div>';
@@ -1991,6 +1992,7 @@ async function ovideoSaveCfg(){
   const hugeEl = document.getElementById('ov-huge');
   const libFirstEl = document.getElementById('ov-libfirst');
   const junk = document.getElementById('ov-junk');
+  const adEl = document.getElementById('ov-ad');
   const maxEl = document.getElementById('ov-max');
   const timeEl = document.getElementById('ov-time');
   const body = {
@@ -1999,6 +2001,7 @@ async function ovideoSaveCfg(){
     hugeLibraryEnabled: !!(hugeEl && hugeEl.checked),
     libraryFirst: !!(libFirstEl && libFirstEl.checked),
     filterJunk: !!(junk && junk.checked),
+    adFilter: !!(adEl && adEl.checked),
     maxPerKeyword: parseInt(maxEl ? maxEl.value : '12', 10) || 12,
     timeoutS: parseInt(timeEl ? timeEl.value : '6', 10) || 6,
     sources: ovSources || [],

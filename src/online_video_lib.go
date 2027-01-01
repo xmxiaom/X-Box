@@ -186,11 +186,12 @@ func ovPeekCatPoster(catKey string) string {
 
 // ovBuildLibCard mediadb/list 中的「📡 在线影视」虚拟媒体库卡片
 func ovBuildLibCard() map[string]any {
+	poster := ovPeekCatPoster("latest")
 	return map[string]any{
 		"guid":             ovLibGUID,
 		"title":            ovLibTitle,
-		"poster":           ovPeekCatPoster("latest"),
-		"posters":          []any{},
+		"poster":           poster,
+		"posters":          ovPosterArr(poster),
 		"category":         "Mix",
 		"view_type":        0,
 		"poster_type":      0,
@@ -198,6 +199,14 @@ func ovBuildLibCard() map[string]any {
 		"access_error":     false,
 		"sort_num":         10000000,
 	}
+}
+
+// ovPosterArr 媒体库卡片/库详情的 posters 为数组（官方形态）；空海报给空数组
+func ovPosterArr(poster string) []any {
+	if strings.TrimSpace(poster) == "" {
+		return []any{}
+	}
+	return []any{poster}
 }
 
 // ovBuildHugeLibCard mediadb/list 中的海量库卡片（🎞 海量电影 / 📺 海量剧集 / 🌸 海量动漫 / 🎤 海量综艺）
@@ -211,7 +220,7 @@ func ovBuildHugeLibCard(lib ovHugeLib) map[string]any {
 		"guid":             lib.GUID,
 		"title":            lib.Title,
 		"poster":           poster,
-		"posters":          []any{},
+		"posters":          ovPosterArr(poster),
 		"category":         "Mix",
 		"view_type":        0,
 		"poster_type":      0,
@@ -223,6 +232,7 @@ func ovBuildHugeLibCard(lib ovHugeLib) map[string]any {
 
 // ovBuildLibMdbDetail GET /v/api/v1/mdb/{guid} 的库详情
 func ovBuildLibMdbDetail(guid, name string) map[string]any {
+	poster := ovPeekCatPoster("latest")
 	return map[string]any{
 		"guid":                guid,
 		"name":                name,
@@ -234,9 +244,9 @@ func ovBuildLibMdbDetail(guid, name string) map[string]any {
 		"auto_scrap_subtitle": 0,
 		"include_adult":       false,
 		"subtitle_lan":        "zh-CN",
-		"poster":              ovPeekCatPoster("latest"),
+		"poster":              poster,
 		"poster_type":         0,
-		"posters":             []any{},
+		"posters":             ovPosterArr(poster),
 		"view_type":           0,
 		"last_update_time":    0,
 		"sort_num":            0,
@@ -260,7 +270,10 @@ func ovBuildLibRootItem() map[string]any {
 	d["ancestor_guid"] = ""
 	d["ancestor_name"] = ""
 	d["ancestor_category"] = ""
-	d["poster"] = ovPeekCatPoster("latest")
+	poster := ovPeekCatPoster("latest")
+	d["poster"] = poster
+	d["posters"] = poster
+	d["backdrops"] = poster
 	d["logic_type"] = 0
 	d["play_item_guid"] = ""
 	d["play_error"] = ""
@@ -283,7 +296,10 @@ func ovBuildHugeRootItem(lib ovHugeLib) map[string]any {
 	d["ancestor_guid"] = ""
 	d["ancestor_name"] = ""
 	d["ancestor_category"] = ""
-	d["poster"] = ovPeekCatPoster("fine|" + lib.Key + "|")
+	poster := ovPeekCatPoster("fine|" + lib.Key + "|")
+	d["poster"] = poster
+	d["posters"] = poster
+	d["backdrops"] = poster
 	d["logic_type"] = 0
 	d["play_item_guid"] = ""
 	d["play_error"] = ""
@@ -298,7 +314,10 @@ func ovBuildCatCard(cat ovLibCategory) map[string]any {
 	d["title"] = cat.Title
 	d["can_play"] = 0
 	d["play_error"] = ""
-	d["poster"] = ovPeekCatPoster(cat.Key)
+	poster := ovPeekCatPoster(cat.Key)
+	d["poster"] = poster
+	d["posters"] = poster
+	d["backdrops"] = poster
 	d["ancestor_guid"] = ovLibGUID
 	d["ancestor_name"] = ovLibTitle
 	d["ancestor_category"] = "Mix"
@@ -321,7 +340,10 @@ func ovBuildCatDetailItem(cat ovLibCategory) map[string]any {
 	d["title"] = cat.Title
 	d["can_play"] = 0
 	d["play_error"] = ""
-	d["poster"] = ovPeekCatPoster(cat.Key)
+	poster := ovPeekCatPoster(cat.Key)
+	d["poster"] = poster
+	d["posters"] = poster
+	d["backdrops"] = poster
 	d["ancestor_guid"] = ovLibGUID
 	d["ancestor_name"] = ovLibTitle
 	d["ancestor_category"] = "Mix"
@@ -343,7 +365,10 @@ func ovBuildFineCatCard(lib ovHugeLib, f ovFineInfo) map[string]any {
 	d["title"] = f.Title
 	d["can_play"] = 0
 	d["play_error"] = ""
-	d["poster"] = ovPeekCatPoster("fine|" + f.Cat + "|" + f.Name + "|")
+	poster := ovPeekCatPoster("fine|" + f.Cat + "|" + f.Name + "|")
+	d["poster"] = poster
+	d["posters"] = poster
+	d["backdrops"] = poster
 	d["ancestor_guid"] = lib.GUID
 	d["ancestor_name"] = lib.Title
 	d["ancestor_category"] = "Mix"
@@ -366,7 +391,10 @@ func ovBuildFineCatDetailItem(lib ovHugeLib, guid, name string) map[string]any {
 	d["title"] = name
 	d["can_play"] = 0
 	d["play_error"] = ""
-	d["poster"] = ovPeekCatPoster("fine|" + lib.Key + "|" + name + "|")
+	poster := ovPeekCatPoster("fine|" + lib.Key + "|" + name + "|")
+	d["poster"] = poster
+	d["posters"] = poster
+	d["backdrops"] = poster
 	d["ancestor_guid"] = lib.GUID
 	d["ancestor_name"] = lib.Title
 	d["ancestor_category"] = "Mix"
@@ -475,6 +503,59 @@ func (o *onlineVideo) ovHandleMediaDBList(w http.ResponseWriter, r *http.Request
 	}
 	delete(doc, "message")
 	doc["data"] = filtered
+	ovWriteJSON(w, doc)
+}
+
+// ovHandleMediaDBSum GET/POST /v/api/v1/mediadb/sum：媒体库计数（{guid:数量} 映射）。
+// 手机端打开媒体库首页会按该计数决定是否显示虚拟库卡片/统计，缺了会被当成空库。
+// 官方 upstream 失败时用空计数兜底（code=0），仍返回虚拟库计数，不影响本地库使用。
+func (o *onlineVideo) ovHandleMediaDBSum(w http.ResponseWriter, r *http.Request) {
+	cfg := o.snapshotConfig()
+	if !cfg.LibraryEnabled {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		o.forward(w, r, body)
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if len(body) == 0 && r.Method == "POST" {
+		body = []byte("{}")
+	}
+	cli := o.upstreamClient()
+	up := o.ovFetchUpstreamBody(cli, r, body)
+
+	doc := map[string]any{}
+	data := map[string]any{}
+	if up != nil && up.err == nil && up.status == 200 && len(up.body) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(up.body))
+		dec.UseNumber()
+		var d map[string]any
+		if dec.Decode(&d) == nil {
+			if m, ok := d["data"].(map[string]any); ok {
+				data = m
+			}
+			doc = d
+		}
+	}
+	if len(doc) == 0 || fmt.Sprint(doc["code"]) != "0" {
+		doc = map[string]any{"code": json.Number("0"), "msg": ""}
+	}
+	// 注入虚拟库计数（媒体库列表与计数保持同一套可见性语义）
+	data[ovLibGUID] = len(ovLibCategories())
+	if cfg.HugeLibraryEnabled {
+		for _, lib := range ovHugeLibs {
+			n := 1 // 索引尚未建立时给最小非零值，避免手机端把海量库当成空库隐藏
+			if idx := ovFineIndexPeek(); idx != nil {
+				if k := len(ovFineInfosForLib(idx, lib.Key)); k > 0 {
+					n = k
+				}
+			}
+			data[lib.GUID] = n
+		}
+	}
+	doc["data"] = data
+	if v, ok := doc["message"]; ok && v != nil {
+		delete(doc, "message")
+	}
 	ovWriteJSON(w, doc)
 }
 

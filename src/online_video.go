@@ -61,6 +61,7 @@ type ovConfig struct {
 	MaxPerKeyword      int        `json:"maxPerKeyword"`      // 每个关键词最多注入多少条在线结果
 	TimeoutS           int        `json:"timeoutS"`           // 等待资源站搜索的最长秒数
 	FilterJunk         bool       `json:"filterJunk"`         // 过滤预告/解说/花絮等噪音
+	AdFilter           bool       `json:"adFilter"`           // 播放清单去广告（过滤 m3u8 插播广告分片，默认开）
 	SourcesRev         int        `json:"sourcesRev,omitempty"`
 	Sources            []ovSource `json:"sources"`
 }
@@ -234,6 +235,7 @@ func ovDefaultConfig() ovConfig {
 		MaxPerKeyword:      ovDefaultLimit,
 		TimeoutS:           ovDefaultTimeout,
 		FilterJunk:         true,
+		AdFilter:           true,
 		SourcesRev:         ovSourcesRev,
 		Sources:            ovDefaultSources(),
 	}
@@ -302,6 +304,9 @@ func (o *onlineVideo) loadConfig() {
 		}
 		if _, ok := raw["filterJunk"]; !ok {
 			c.FilterJunk = true
+		}
+		if _, ok := raw["adFilter"]; !ok {
+			c.AdFilter = true
 		}
 		if _, ok := raw["onlineFirst"]; !ok {
 			c.OnlineFirst = true
@@ -1019,6 +1024,7 @@ func (s *Server) handleOnlineVideoConfig(w http.ResponseWriter, r *http.Request)
 		MaxPerKeyword      *int       `json:"maxPerKeyword"`
 		TimeoutS           *int       `json:"timeoutS"`
 		FilterJunk         *bool      `json:"filterJunk"`
+		AdFilter           *bool      `json:"adFilter"`
 		Sources            []ovSource `json:"sources"`
 	}
 	if json.Unmarshal(body, &in) != nil {
@@ -1048,6 +1054,9 @@ func (s *Server) handleOnlineVideoConfig(w http.ResponseWriter, r *http.Request)
 	}
 	if in.FilterJunk != nil {
 		cfg.FilterJunk = *in.FilterJunk
+	}
+	if in.AdFilter != nil {
+		cfg.AdFilter = *in.AdFilter
 	}
 	if in.Sources != nil {
 		cfg.Sources = in.Sources

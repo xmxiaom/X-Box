@@ -72,6 +72,27 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// 媒体库列表：注入「📡 在线影视」虚拟库（本地媒体库往后排）
 		o.ovHandleMediaDBList(w, r)
 
+	case p == "/v/api/v1/mediadb/sum":
+		// 媒体库计数：补上虚拟库计数，否则手机端按计数找卡片会落空
+		o.ovHandleMediaDBSum(w, r)
+
+	case p == "/v/api/v1/media/p" && r.Method == "POST":
+		// 手机原生播放器的媒体控制（media.quit / media.resetQuality 等）：
+		// 在线 playLink 由本代理自己处理，直接回成功，避免透传官方报不存在
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		var in struct {
+			PlayLink string `json:"playLink"`
+			Req      string `json:"req"`
+			Reqid    any    `json:"reqid"`
+		}
+		if json.Unmarshal(body, &in) == nil && ovIsOnlinePlayLink(in.PlayLink, in.Req) {
+			ovWriteJSON(w, map[string]any{"code": 0, "msg": "", "data": map[string]any{
+				"reqid": in.Reqid, "result": "succ",
+			}})
+			return
+		}
+		o.forward(w, r, body)
+
 	case strings.HasPrefix(p, "/v/api/v1/mdb/"):
 		// App/Web 打开媒体库前的库存在校验
 		guid := strings.TrimSpace(strings.TrimPrefix(p, "/v/api/v1/mdb/"))
@@ -158,7 +179,7 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case p == "/v/api/v1/play/info" && r.Method == "POST":
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-		guid := ovGUIDFromBody(body, "item_guid", "media_guid", "guid")
+		guid := ovGUIDFromRequest(r, body, "item_guid", "media_guid", "guid")
 		if ovIsOnlineGUID(guid) {
 			o.handlePlayInfo(w, r, guid)
 		} else {
@@ -167,7 +188,7 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case p == "/v/api/v1/play/play" && r.Method == "POST":
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-		mg := ovGUIDFromBody(body, "media_guid", "guid", "video_guid")
+		mg := ovGUIDFromRequest(r, body, "media_guid", "guid", "video_guid")
 		if ovIsOnlineGUID(mg) {
 			o.handlePlayPlay(w, r, body, mg)
 		} else {
@@ -176,7 +197,7 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case p == "/v/api/v1/stream" && r.Method == "POST":
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-		mg := ovGUIDFromBody(body, "media_guid", "guid", "video_guid")
+		mg := ovGUIDFromRequest(r, body, "media_guid", "guid", "video_guid")
 		if ovIsOnlineGUID(mg) {
 			o.handleStreamPost(w, r, body, mg)
 		} else {
@@ -194,7 +215,9 @@ func (o *onlineVideo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(p, "/v/media/online/"):
 		o.handleMediaOnline(w, r)
 
-	case strings.HasPrefix(p, "/v/api/v1/sys/img/online/"):
+	case strings.HasPrefix(p, "/v/api/v1/sys/img/") && strings.Contains(p, "/online/"):
+		// 在线海报：手机原生客户端（Android/iOS）会把相对海报路径再套一层
+		// /v/api/v1/sys/img/ 前缀（双拼路径），这里统一从最后一个 /online/ 解析令牌
 		o.serveOnlineImage(w, r)
 
 	default:
@@ -300,6 +323,32 @@ func ovGUIDFromBody(body []byte, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// ovGUIDFromRequest 从 JSON 体取 guid；体里没有时从 URL query 兜底（新版 App 有走 query 的）
+func ovGUIDFromRequest(r *http.Request, body []byte, keys ...string) string {
+	if g := ovGUIDFromBody(body, keys...); g != "" {
+		return g
+	}
+	if r == nil {
+		return ""
+	}
+	q := r.URL.Query()
+	for _, k := range keys {
+		if v := strings.TrimSpace(q.Get(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// ovIsOnlinePlayLink 是否为在线视频的播放链接/媒体控制请求
+func ovIsOnlinePlayLink(playLink, req string) bool {
+	pl := strings.TrimSpace(playLink)
+	if strings.HasPrefix(pl, ovOnlinePrefix+"/") || strings.Contains(pl, ovOnlinePrefix+"/") {
+		return true
+	}
+	return strings.HasPrefix(strings.TrimSpace(req), "media.")
 }
 
 // ovWriteJSON 写 JSON 响应
@@ -490,6 +539,8 @@ func ovBuildSearchCard(t *ovTitle) map[string]any {
 		"type":                     typ,
 		"genres":                   []any{},
 		"poster":                   poster,
+		"posters":                  poster,
+		"backdrops":                poster,
 		"poster_width":             0,
 		"poster_height":            0,
 		"is_favorite":              0,
@@ -559,7 +610,7 @@ func ovBaseItem() map[string]any {
 	return map[string]any{
 		"guid": "", "lan": "zh-CN", "imdb_id": "", "trim_id": "", "tv_title": "",
 		"parent_guid": "", "parent_title": "", "title": "", "type": "Episode",
-		"poster": "", "poster_width": 0, "poster_height": 0, "is_favorite": 0,
+		"poster": "", "posters": "", "backdrops": "", "poster_width": 0, "poster_height": 0, "is_favorite": 0,
 		"watched": 0, "is_watched": 0, "watched_ts": 0, "vote_average": "0",
 		"media_stream": map[string]any{"resolutions": nil, "audio_type": nil, "color_range_type": nil},
 		"release_date": "", "season_number": 1, "episode_number": 0, "air_date": "",
@@ -1198,32 +1249,76 @@ var (
 	ovPlayerURLRe  = regexp.MustCompile(`"url"\s*:\s*"([^"]+)"`)
 )
 
-// ovSniffMediaURL 从播放页 HTML 中提取媒体地址（嗅探 player_aaaa JSON / 转义 URL）
+// ovLooksAdMediaURL 媒体地址是否带明显广告特征（路径关键字或广告子域）
+func ovLooksAdMediaURL(u string) bool {
+	lu := strings.ToLower(strings.TrimSpace(u))
+	if lu == "" {
+		return false
+	}
+	if ovAdURLWordsRe.MatchString(lu) {
+		return true
+	}
+	if pu, err := url.Parse(lu); err == nil && pu.Host != "" {
+		for _, seg := range strings.Split(pu.Host, ".") {
+			if seg == "ad" || seg == "ads" || seg == "advert" || seg == "gg" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ovSniffMediaURL 从播放页 HTML 中提取媒体地址（嗅探 player_aaaa JSON / 转义 URL）。
+// 分享页里常混有广告/弹窗 m3u8，收集全部候选后优先取非广告特征的候选，避免解析到广告。
 func ovSniffMediaURL(html, pageURL string) string {
-	// 1) player_aaaa 之类的 JSON 配置里的 url 字段
-	if m := ovPlayerURLRe.FindStringSubmatch(html); len(m) > 1 {
-		cand := ovUnescapeMedia(m[1])
-		if ovLooksHLS(cand) || strings.Contains(strings.ToLower(cand), ".mp4") {
-			if abs, err := url.Parse(pageURL); err == nil {
-				if ref, err := url.Parse(strings.ReplaceAll(cand, `\/`, "/")); err == nil {
-					return abs.ResolveReference(ref).String()
-				}
+	base, _ := url.Parse(pageURL)
+	abs := func(cand string) string {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			return ""
+		}
+		if base != nil {
+			if ref, err := url.Parse(cand); err == nil {
+				return base.ResolveReference(ref).String()
 			}
-			return ovUnescapeMedia(cand)
+		}
+		return cand
+	}
+	var cands []string
+	seen := map[string]bool{}
+	add := func(c string) {
+		c = strings.TrimSpace(c)
+		if c == "" || seen[c] {
+			return
+		}
+		seen[c] = true
+		cands = append(cands, c)
+	}
+	// 1) player_aaaa 之类的 JSON 配置里的 url 字段（最可信）
+	for _, m := range ovPlayerURLRe.FindAllStringSubmatch(html, -1) {
+		if len(m) > 1 {
+			c := ovUnescapeMedia(m[1])
+			lc := strings.ToLower(c)
+			if ovLooksHLS(c) || strings.Contains(lc, ".mp4") {
+				add(c)
+			}
 		}
 	}
+	// 2) 页面内联的 m3u8 / mp4（可能有多个，含广告）
 	for _, rx := range []*regexp.Regexp{ovM3U8Re, ovMP4Re} {
-		if m := rx.FindString(html); m != "" {
-			cand := ovUnescapeMedia(m)
-			if base, err := url.Parse(pageURL); err == nil {
-				if ref, err := url.Parse(cand); err == nil {
-					return base.ResolveReference(ref).String()
-				}
-			}
-			return cand
+		for _, m := range rx.FindAllString(html, -1) {
+			add(ovUnescapeMedia(m))
 		}
 	}
-	return ""
+	if len(cands) == 0 {
+		return ""
+	}
+	for _, c := range cands {
+		if !ovLooksAdMediaURL(c) {
+			return abs(c)
+		}
+	}
+	return abs(cands[0])
 }
 
 // ovUnescapeMedia 还原 JSON/JS 转义的 URL（\/ → /，unicode 转义 & 等）
@@ -1268,6 +1363,12 @@ func (o *onlineVideo) ovServePlaylist(w http.ResponseWriter, r *http.Request, mg
 		}
 		text, base, kind, err := o.ovPlaylistTry(ctx, mg, candidates[i], 0)
 		if err == nil && kind == "hls" {
+			// 去广告 + 补 ENDLIST 后再改写分片地址（清单级处理，不改正片）
+			if o.snapshotConfig().AdFilter {
+				if out, changed := ovFilterHLSAds(text); changed {
+					text = out
+				}
+			}
 			out := ovRewriteM3U8(text, base, mg)
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.Header().Set("Cache-Control", "no-store")
@@ -1325,7 +1426,21 @@ func (o *onlineVideo) ovPlaylistTry(ctx context.Context, mg, streamURL string, d
 	}
 	trimmed := bytes.TrimSpace(body)
 	if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
-		return string(trimmed), base, "hls", nil
+		text := string(trimmed)
+		// 广告循环占位清单：视为该线路失败，让上层继续换线
+		if o.snapshotConfig().AdFilter && ovLooksAdLoopHLS(text) {
+			return "", "", "", fmt.Errorf("线路返回的是循环广告占位清单")
+		}
+		// 主清单：预检第一个子清单（子清单失效/循环广告时同样换线，原生播放器不会自己换）
+		if depth < 1 && strings.Contains(text, "#EXT-X-STREAM-INF") && o.snapshotConfig().AdFilter {
+			if v := ovFirstVariantURL(text, base); v != "" {
+				sub, _, sk, serr := o.ovPlaylistTry(ctx, mg, v, depth+1)
+				if serr != nil || sk != "hls" || ovLooksAdLoopHLS(sub) {
+					return "", "", "", fmt.Errorf("线路子清单不可用或为循环广告")
+				}
+			}
+		}
+		return text, base, "hls", nil
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if (strings.Contains(ct, "html") || bytes.HasPrefix(trimmed, []byte("<"))) && depth < 2 {
@@ -1341,6 +1456,36 @@ func (o *onlineVideo) ovPlaylistTry(ctx context.Context, mg, streamURL string, d
 	}
 	// 直链媒体（video/mp4 等）
 	return "", "", "mp4", nil
+}
+
+// ovFirstVariantURL 取 master 清单里第一个变体（#EXT-X-STREAM-INF 后的 URI）的绝对地址
+func ovFirstVariantURL(master, baseURL string) string {
+	lines := strings.Split(strings.ReplaceAll(master, "\r\n", "\n"), "\n")
+	base, _ := url.Parse(baseURL)
+	want := false
+	for _, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "#EXT-X-STREAM-INF") {
+			want = true
+			continue
+		}
+		if strings.HasPrefix(t, "#") {
+			continue
+		}
+		if !want {
+			continue
+		}
+		if base != nil {
+			if ref, err := url.Parse(t); err == nil {
+				return base.ResolveReference(ref).String()
+			}
+		}
+		return t
+	}
+	return ""
 }
 
 // ovNormName 片名归一化（只保留字母数字与汉字、小写）用于跨站同名匹配
@@ -1552,13 +1697,7 @@ func (o *onlineVideo) ovProxyRemote(w http.ResponseWriter, r *http.Request, remo
 		if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.String() != "" {
 			base = resp.Request.URL.String()
 		}
-		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		_, _ = io.WriteString(w, ovRewriteM3U8(string(body), base, mg))
-		o.mu.Lock()
-		o.stats.Proxy++
-		o.mu.Unlock()
+		o.ovWriteM3U8(w, body, base, mg)
 		return
 	}
 	if isPlaylist {
@@ -1571,16 +1710,32 @@ func (o *onlineVideo) ovProxyRemote(w http.ResponseWriter, r *http.Request, remo
 		if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.String() != "" {
 			base = resp.Request.URL.String()
 		}
-		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		_, _ = io.WriteString(w, ovRewriteM3U8(string(body), base, mg))
-		o.mu.Lock()
-		o.stats.Proxy++
-		o.mu.Unlock()
+		o.ovWriteM3U8(w, body, base, mg)
 		return
 	}
 	o.ovCopyStream(w, r, resp, resp.Body, "")
+}
+
+// ovWriteM3U8 把代理到的播放列表（主清单/子清单）过滤去广告后改写地址返回客户端。
+// 若为循环广告占位清单返回 502，播放器会重试/上层换线。
+func (o *onlineVideo) ovWriteM3U8(w http.ResponseWriter, body []byte, base, mg string) {
+	text := string(body)
+	if o.snapshotConfig().AdFilter {
+		if ovLooksAdLoopHLS(text) {
+			http.Error(w, "该线路返回循环广告占位清单", http.StatusBadGateway)
+			return
+		}
+		if out, changed := ovFilterHLSAds(text); changed {
+			text = out
+		}
+	}
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	_, _ = io.WriteString(w, ovRewriteM3U8(text, base, mg))
+	o.mu.Lock()
+	o.stats.Proxy++
+	o.mu.Unlock()
 }
 
 // ovCopyStream 把远端响应流式写回客户端（保留 200/206/416、Range 与长度头）
@@ -1631,16 +1786,33 @@ func (o *onlineVideo) ovServeDirect(w http.ResponseWriter, r *http.Request, mg s
 		http.Error(w, "线路已失效或缺少该分集", 410)
 		return
 	}
-	if wrapper == "HLS" && ovLooksHLS(streamURL) {
+	if wrapper == "HLS" {
+		if strings.HasPrefix(r.URL.Path, "/v/api/v1/media/range/") {
+			// 手机原生 App（Flutter）直接 GET media/range/<mg>：不走 302，直接回改写后的清单，
+			// 避免不跟随重定向/期望 200 清单的播放器起播失败
+			o.ovServePlaylist(w, r, mg)
+			return
+		}
 		http.Redirect(w, r, ovOnlinePrefix+"/"+url.PathEscape(mg)+"/main.m3u8", http.StatusFound)
 		return
 	}
 	o.ovProxyRemote(w, r, streamURL, mg, false)
 }
 
-// serveOnlineImage /v/api/v1/sys/img/online/{tok}：在线海报代理（带缓存与占位图兜底）
+// serveOnlineImage 在线海报代理（带缓存与占位图兜底）。
+// 兼容多种路径形态：/v/api/v1/sys/img/online/<tok>，以及手机原生客户端二次拼接的
+// /v/api/v1/sys/img/v/api/v1/sys/img/online/<tok>（可能带 .jpg 后缀）。
 func (o *onlineVideo) serveOnlineImage(w http.ResponseWriter, r *http.Request) {
-	tok := strings.TrimPrefix(r.URL.Path, "/v/api/v1/sys/img/online/")
+	p := r.URL.Path
+	idx := strings.LastIndex(p, "/online/")
+	if idx < 0 {
+		o.writePlaceholderImage(w)
+		return
+	}
+	tok := p[idx+len("/online/"):]
+	if j := strings.IndexAny(tok, "/?#"); j >= 0 {
+		tok = tok[:j]
+	}
 	tok = strings.TrimSuffix(tok, ".jpg")
 	raw, err := base64.RawURLEncoding.DecodeString(tok)
 	pic := ""
