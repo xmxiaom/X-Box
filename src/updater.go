@@ -129,7 +129,7 @@ func updGet(target string, tries int) ([]byte, bool) {
 	if tries < 1 {
 		tries = 1
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 8 * time.Second}
 	for i := 0; i < tries; i++ {
 		req, err := http.NewRequest("GET", target, nil)
 		if err == nil {
@@ -172,11 +172,17 @@ func checkUpdate() UpdateInfo {
 	atomic.StoreInt64(&updateInProgress, 1)
 	defer atomic.StoreInt64(&updateInProgress, 0)
 
-	// 1) 两条来源都取：raw manifest（无限流，但 Gitee 仓库代码同步/缓存可能滞后）
+	// 1) 两条来源并行取：raw manifest（无限流，但 Gitee 仓库代码同步/缓存可能滞后）
 	//    与 releases/latest（权威，匿名可能被限流）——取版本号较高者，避免任一来源
-	//    滞后把「有新版本」误判成「已是最新」。
-	rawLatest := fetchRawVersion()
-	rel, apiNote := fetchLatestRelease()
+	//    滞后把「有新版本」误判成「已是最新」。并行可避免某一路超时拖慢整体。
+	var rawLatest string
+	var rel ghRelease
+	var apiNote string
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); rawLatest = fetchRawVersion() }()
+	go func() { defer wg.Done(); rel, apiNote = fetchLatestRelease() }()
+	wg.Wait()
 	apiLatest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
 
 	latest, src := rawLatest, "raw-manifest"
